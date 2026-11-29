@@ -3,6 +3,7 @@
 use App\Models\AlokasiRuangan;
 use App\Models\JadwalWfo;
 use App\Models\PeriodeWfo;
+use App\Models\Personil;
 use App\Models\Ruangan;
 use App\Models\Tim;
 use App\Models\User;
@@ -98,10 +99,10 @@ test('moving team in jadwal wfo clears old day allocations and auto assigns new 
         ->call('pindahTim', $jadwal->id, 'selasa');
 
     // Alokasi pada hari Senin harus hilang
-    expect(AlokasiRuangan::where('tim_id', $tim->id)->where('tanggal', '2026-08-03')->exists())->toBeFalse();
+    expect(AlokasiRuangan::where('tim_id', $tim->id)->whereDate('tanggal', '2026-08-03')->exists())->toBeFalse();
 
     // Dan otomatis dialokasikan ke hari Selasa (2026-08-04) karena Ruangan 101 tersedia
-    expect(AlokasiRuangan::where('tim_id', $tim->id)->where('tanggal', '2026-08-04')->exists())->toBeTrue();
+    expect(AlokasiRuangan::where('tim_id', $tim->id)->whereDate('tanggal', '2026-08-04')->exists())->toBeTrue();
 });
 
 test('alokasi ruangan grid validates team wfo schedule and syncs with wfo', function () {
@@ -171,4 +172,47 @@ test('generating jadwal wfo automatically creates synchronized room allocations'
 
     // AlokasiRuangan harus otomatis tersinkronisasi dan terbuat
     expect(AlokasiRuangan::count())->toBeGreaterThan(0);
+});
+
+test('autoAssignRoomIfAvailable menghitung kapasitas per satu hari bukan akumulasi 4 minggu', function () {
+    $admin = User::factory()->create(['role' => 'admin']);
+
+    $periode = PeriodeWfo::create([
+        'tanggal_mulai' => '2026-08-03', // Senin
+        'tanggal_selesai' => '2026-08-30', // 4 minggu
+        'keterangan' => 'Agustus 2026',
+        'status' => 'aktif',
+    ]);
+
+    $ruangA = Ruangan::create(['nama_ruangan' => 'Ruang A', 'kapasitas' => 8, 'status' => 'tersedia']);
+    $ruangB = Ruangan::create(['nama_ruangan' => 'Ruang B', 'kapasitas' => 4, 'status' => 'tersedia']);
+
+    $tim1 = Tim::create(['nama_tim' => 'Tim 1', 'status' => 'active']);
+    $tim2 = Tim::create(['nama_tim' => 'Tim 2', 'status' => 'active']);
+    $tim3 = Tim::create(['nama_tim' => 'Tim 3', 'status' => 'active']);
+
+    for ($i = 1; $i <= 4; $i++) {
+        Personil::create(['tim_id' => $tim1->id, 'nama' => "T1-{$i}", 'status' => 'aktif']);
+        Personil::create(['tim_id' => $tim2->id, 'nama' => "T2-{$i}", 'status' => 'aktif']);
+    }
+    for ($i = 1; $i <= 3; $i++) {
+        Personil::create(['tim_id' => $tim3->id, 'nama' => "T3-{$i}", 'status' => 'aktif']);
+    }
+
+    JadwalWfo::create(['periode_wfo_id' => $periode->id, 'tim_id' => $tim1->id, 'hari' => 'senin']);
+    JadwalWfo::create(['periode_wfo_id' => $periode->id, 'tim_id' => $tim2->id, 'hari' => 'senin']);
+
+    $mondays = ['2026-08-03', '2026-08-10', '2026-08-17', '2026-08-24'];
+    foreach ($mondays as $m) {
+        AlokasiRuangan::create(['tim_id' => $tim1->id, 'ruangan_id' => $ruangA->id, 'tanggal' => $m, 'expected_attendance' => 4]);
+        AlokasiRuangan::create(['tim_id' => $tim2->id, 'ruangan_id' => $ruangB->id, 'tanggal' => $m, 'expected_attendance' => 4]);
+    }
+
+    Livewire::actingAs($admin)
+        ->test('pages::admin.jadwal-wfo-grid')
+        ->call('tambahTim', 'senin', $tim3->id);
+
+    $allocsTim3 = AlokasiRuangan::where('tim_id', $tim3->id)->get();
+    expect($allocsTim3)->toHaveCount(4);
+    expect($allocsTim3->pluck('ruangan_id')->unique()->all())->toBe([$ruangA->id]);
 });

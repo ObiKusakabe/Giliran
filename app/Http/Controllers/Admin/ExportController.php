@@ -152,7 +152,7 @@ class ExportController extends Controller
         // 5. Data Ruangan
         $dataRuangan = $includeRuangan
             ? AlokasiRuangan::with(['tim', 'ruangan'])
-                ->whereBetween('tanggal', [$mulai, $selesai])
+                ->betweenDates($mulai, $selesai)
                 ->orderBy('tanggal')
                 ->get()
             : collect();

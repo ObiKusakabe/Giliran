@@ -45,22 +45,21 @@ test('slot jumat adalah asr saja', function () {
     expect((new LraScheduler)->tentukanSlotAdzan(Carbon::parse('2026-08-07')))->toBe(['asr']);
 });
 
-test('slot sabtu adalah dhuhr saja', function () {
-    expect((new LraScheduler)->tentukanSlotAdzan(Carbon::parse('2026-08-08')))->toBe(['dhuhr']);
+test('slot sabtu adalah kosong', function () {
+    expect((new LraScheduler)->tentukanSlotAdzan(Carbon::parse('2026-08-08')))->toBe([]);
 });
 
 // ── expandTanggal ─────────────────────────────────────────────────────────────
 
-test('expandTanggal skip hari minggu', function () {
+test('expandTanggal skip hari sabtu dan minggu', function () {
     $list = (new LraScheduler)->expandTanggal(
         Carbon::parse('2026-08-07'), // Jumat
         Carbon::parse('2026-08-10')  // Senin
     );
 
-    expect($list)->toHaveCount(3); // Jumat, Sabtu, Senin
+    expect($list)->toHaveCount(2); // Jumat, Senin
     expect($list[0]->toDateString())->toBe('2026-08-07');
-    expect($list[1]->toDateString())->toBe('2026-08-08');
-    expect($list[2]->toDateString())->toBe('2026-08-10');
+    expect($list[1]->toDateString())->toBe('2026-08-10');
 });
 
 // ── pilihKandidat ─────────────────────────────────────────────────────────────
@@ -206,4 +205,88 @@ test('generateAdzanKajian hanya menjadwalkan personil laki-laki', function () {
 
     expect($personilIds)->toContain($pLaki->id);
     expect($personilIds)->not->toContain($pPerempuan->id);
+});
+
+test('generateAlokasiRuangan berbagi ruangan hingga maks 2 tim saat jumlah tim > jumlah ruangan (Tier 2)', function () {
+    $periode = buatPeriode();
+    $tim1 = buatTim('Tim S1', ['A1', 'A2', 'A3']);
+    $tim2 = buatTim('Tim S2', ['B1', 'B2', 'B3']);
+    $tim3 = buatTim('Tim S3', ['C1', 'C2', 'C3']);
+
+    foreach ([$tim1, $tim2, $tim3] as $t) {
+        JadwalWfo::create(['periode_wfo_id' => $periode->id, 'tim_id' => $t->id, 'hari' => 'senin']);
+    }
+
+    Ruangan::create(['nama_ruangan' => 'R1', 'kapasitas' => 8, 'status' => 'tersedia']);
+    Ruangan::create(['nama_ruangan' => 'R2', 'kapasitas' => 8, 'status' => 'tersedia']);
+
+    $hasil = (new LraScheduler)->generateAlokasiRuangan([Carbon::parse('2026-08-03')], $periode->id);
+
+    expect($hasil)->toHaveCount(3);
+    $countsPerRoom = collect($hasil)->countBy('ruangan_id')->values()->sort()->values()->all();
+    expect($countsPerRoom)->toBe([1, 2]);
+});
+
+test('generateAlokasiRuangan menghormati batas MAX_TIM_PER_RUANGAN = 2', function () {
+    $periode = buatPeriode();
+    $tims = [
+        buatTim('Tim M1', ['P1', 'P2']),
+        buatTim('Tim M2', ['P3', 'P4']),
+        buatTim('Tim M3', ['P5', 'P6']),
+        buatTim('Tim M4', ['P7', 'P8']),
+    ];
+
+    foreach ($tims as $t) {
+        JadwalWfo::create(['periode_wfo_id' => $periode->id, 'tim_id' => $t->id, 'hari' => 'senin']);
+    }
+
+    // R1 kapasitas sangat besar (30), R2 kapasitas kecil (3) -> tetap tidak boleh menumpuk 3 tim di R1
+    Ruangan::create(['nama_ruangan' => 'R1 Besar', 'kapasitas' => 30, 'status' => 'tersedia']);
+    Ruangan::create(['nama_ruangan' => 'R2 Kecil', 'kapasitas' => 3, 'status' => 'tersedia']);
+
+    $hasil = (new LraScheduler)->generateAlokasiRuangan([Carbon::parse('2026-08-03')], $periode->id);
+
+    expect($hasil)->toHaveCount(4);
+    $maxPerRoom = collect($hasil)->countBy('ruangan_id')->max();
+    expect($maxPerRoom)->toBeLessThanOrEqual(LraScheduler::MAX_TIM_PER_RUANGAN);
+});
+
+test('generateAlokasiRuanganBestFit mengalokasikan semua tim termasuk over-capacity dan patuh maks 2 tim', function () {
+    $periode = buatPeriode();
+    $timBesar = buatTim('Tim Besar', ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'A9', 'A10', 'A11', 'A12']); // 12 > max room (8)
+    $timSedang = buatTim('Tim Sedang', ['B1', 'B2', 'B3', 'B4']);
+    $timKecil1 = buatTim('Tim Kecil 1', ['C1', 'C2']);
+    $timKecil2 = buatTim('Tim Kecil 2', ['D1', 'D2']);
+
+    foreach ([$timBesar, $timSedang, $timKecil1, $timKecil2] as $t) {
+        JadwalWfo::create(['periode_wfo_id' => $periode->id, 'tim_id' => $t->id, 'hari' => 'senin']);
+    }
+
+    Ruangan::create(['nama_ruangan' => 'R1', 'kapasitas' => 8, 'status' => 'tersedia']);
+    Ruangan::create(['nama_ruangan' => 'R2', 'kapasitas' => 6, 'status' => 'tersedia']);
+
+    $hasil = (new LraScheduler)->generateAlokasiRuanganBestFit([Carbon::parse('2026-08-03')], $periode->id);
+
+    expect($hasil)->toHaveCount(4);
+    expect(collect($hasil)->pluck('tim_id')->all())->toContain($timBesar->id);
+    expect(collect($hasil)->countBy('ruangan_id')->max())->toBeLessThanOrEqual(LraScheduler::MAX_TIM_PER_RUANGAN);
+});
+
+test('getRepresentativeWeekDates mengembalikan tanggal representatif pertama Senin-Jumat untuk periode mulai Kamis', function () {
+    $periode = PeriodeWfo::create([
+        'tanggal_mulai' => '2026-10-01', // Kamis
+        'tanggal_selesai' => '2026-10-31',
+        'keterangan' => 'Oktober 2026',
+        'status' => 'aktif',
+    ]);
+
+    $rep = (new LraScheduler)->getRepresentativeWeekDates($periode);
+
+    expect($rep)->toBe([
+        'senin' => '2026-10-05',
+        'selasa' => '2026-10-06',
+        'rabu' => '2026-10-07',
+        'kamis' => '2026-10-01',
+        'jumat' => '2026-10-02',
+    ]);
 });

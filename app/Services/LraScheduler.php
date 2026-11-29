@@ -6,10 +6,12 @@ use App\Models\AlokasiRuangan;
 use App\Models\JadwalAdzanKitab;
 use App\Models\JadwalBriefing;
 use App\Models\JadwalWfo;
+use App\Models\PeriodeWfo;
 use App\Models\Personil;
 use App\Models\Ruangan;
 use App\Models\Tim;
 use Carbon\Carbon;
+use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 
 /**
@@ -26,6 +28,20 @@ use Illuminate\Support\Collection;
  */
 class LraScheduler
 {
+    public const MAX_TIM_PER_RUANGAN = 2;
+
+    /** @var array<int, string> */
+    public const HARI_KERJA = ['senin', 'selasa', 'rabu', 'kamis', 'jumat'];
+
+    /** @var array<int, string> */
+    public const ISO_TO_HARI = [
+        1 => 'senin',
+        2 => 'selasa',
+        3 => 'rabu',
+        4 => 'kamis',
+        5 => 'jumat',
+    ];
+
     // ── Slot adzan/kajian per hari kerja (GEN-04, §2.5) ──────────────────────
 
     /** @return array<string> slot waktu aktif untuk tanggal tertentu */
@@ -465,11 +481,85 @@ class LraScheduler
      *
      * @return int Number of expected attendees (active personil)
      */
-    private function hitungExpectedAttendance(int $timId): int
+    public function hitungExpectedAttendance(int $timId): int
     {
         return Personil::where('tim_id', $timId)
             ->where('status', 'aktif')
             ->count();
+    }
+
+    /**
+     * Kembalikan tanggal representatif pertama untuk masing-masing hari Senin-Jumat
+     * yang benar-benar jatuh di dalam rentang [tanggal_mulai, tanggal_selesai] periode.
+     *
+     * @return array<string, string|null>
+     */
+    public function getRepresentativeWeekDates(PeriodeWfo $periode): array
+    {
+        $result = array_fill_keys(self::HARI_KERJA, null);
+
+        if (! $periode->tanggal_mulai || ! $periode->tanggal_selesai) {
+            return $result;
+        }
+
+        $cur = Carbon::parse($periode->tanggal_mulai)->startOfDay();
+        $end = Carbon::parse($periode->tanggal_selesai)->startOfDay();
+        $filled = 0;
+
+        while ($cur->lte($end) && $filled < count(self::HARI_KERJA)) {
+            $hari = self::ISO_TO_HARI[$cur->dayOfWeekIso] ?? null;
+            if ($hari !== null && $result[$hari] === null) {
+                $result[$hari] = $cur->toDateString();
+                $filled++;
+            }
+            $cur->addDay();
+        }
+
+        return $result;
+    }
+
+    /**
+     * Kembalikan semua tanggal Y-m-d dalam periode untuk hari kerja ISO tertentu (1=Senin..5=Jumat).
+     *
+     * @return array<int, string>
+     */
+    public function getDatesForDayOfWeek(PeriodeWfo $periode, int $dayOfWeekIso): array
+    {
+        if ($dayOfWeekIso < 1 || $dayOfWeekIso > 5 || ! $periode->tanggal_mulai || ! $periode->tanggal_selesai) {
+            return [];
+        }
+
+        $dates = [];
+        $cur = Carbon::parse($periode->tanggal_mulai)->startOfDay();
+        $end = Carbon::parse($periode->tanggal_selesai)->startOfDay();
+
+        while ($cur->lte($end)) {
+            if ($cur->dayOfWeekIso === $dayOfWeekIso) {
+                $dates[] = $cur->toDateString();
+            }
+            $cur->addDay();
+        }
+
+        return $dates;
+    }
+
+    /**
+     * Cek apakah sebuah tanggal berada di dalam rentang inklusif periode aktif.
+     */
+    public function isDateInPeriode(PeriodeWfo $periode, CarbonInterface|string $date): bool
+    {
+        if (! $periode->tanggal_mulai || ! $periode->tanggal_selesai) {
+            return false;
+        }
+
+        $target = $date instanceof CarbonInterface
+            ? Carbon::parse($date->toDateString())->startOfDay()
+            : Carbon::parse($date)->startOfDay();
+
+        $start = Carbon::parse($periode->tanggal_mulai)->startOfDay();
+        $end = Carbon::parse($periode->tanggal_selesai)->startOfDay();
+
+        return $target->betweenIncluded($start, $end);
     }
 
     /**
@@ -481,7 +571,7 @@ class LraScheduler
      * LRA per ruangan, scope per tim — ruangan paling jarang dipakai tim itu.
      *
      * @param  Carbon[]  $tanggalList
-     * @return array<int, array{tim_id: int, ruangan_id: int, tanggal: string}>
+     * @return array<int, array{tim_id: int, ruangan_id: int, tanggal: string, expected_attendance: int}>
      */
     public function generateAlokasiRuangan(array $tanggalList, int $periodeWfoId): array
     {
@@ -502,12 +592,16 @@ class LraScheduler
 
         $ruangans = Ruangan::where('status', 'tersedia')->orderBy('id')->get();
 
-        // 1. Tentukan tanggal unik untuk siklus 1 minggu pertama (Senin - Sabtu)
+        if ($ruangans->isEmpty()) {
+            return [];
+        }
+
+        // 1. Tentukan tanggal unik untuk siklus 1 minggu pertama (Senin - Jumat)
         $seenDays = [];
         $firstWeekDates = [];
         foreach ($tanggalList as $tanggal) {
             $namaHari = $this->namaHariIndonesia($tanggal);
-            if (! isset($seenDays[$namaHari]) && in_array($namaHari, ['senin', 'selasa', 'rabu', 'kamis', 'jumat'])) {
+            if (! isset($seenDays[$namaHari]) && in_array($namaHari, self::HARI_KERJA, true)) {
                 $seenDays[$namaHari] = true;
                 $firstWeekDates[] = $tanggal;
             }
@@ -523,8 +617,9 @@ class LraScheduler
                 ->whereHas('tim', fn ($q) => $q->where('status', 'active')->whereNull('deleted_at'))
                 ->pluck('tim_id');
 
-            // Track capacity used per room for this day
+            // Track capacity used & team count per room for this day
             $ruanganCapacityUsed = [];
+            $ruanganTeamCount = [];
 
             foreach ($timIds as $timId) {
                 if (! isset($counterPerTim[$timId])) {
@@ -537,6 +632,7 @@ class LraScheduler
                     $ruangans,
                     $counterPerTim[$timId],
                     $ruanganCapacityUsed,
+                    $ruanganTeamCount,
                     $expectedAttendance
                 );
 
@@ -553,8 +649,9 @@ class LraScheduler
                 $counterPerTim[$timId][$ruanganTerpilih->id] =
                     ($counterPerTim[$timId][$ruanganTerpilih->id] ?? 0) + 1;
 
-                // Accumulate capacity used for the room
+                // Accumulate capacity used & team count for the room
                 $ruanganCapacityUsed[$ruanganTerpilih->id] = ($ruanganCapacityUsed[$ruanganTerpilih->id] ?? 0) + $expectedAttendance;
+                $ruanganTeamCount[$ruanganTerpilih->id] = ($ruanganTeamCount[$ruanganTerpilih->id] ?? 0) + 1;
             }
         }
 
@@ -577,6 +674,164 @@ class LraScheduler
         }
 
         return $hasil;
+    }
+
+    /**
+     * Generate alokasi ruangan otomatis dengan strategi Best Fit Decreasing (4-Tier + MAX_TIM_PER_RUANGAN).
+     * Tidak pernah membuang tim meskipun melebihi kapasitas ruangan terbesar.
+     *
+     * @param  Carbon[]  $tanggalList
+     * @return array<int, array{tim_id: int, ruangan_id: int, tanggal: string, expected_attendance: int}>
+     */
+    public function generateAlokasiRuanganBestFit(array $tanggalList, int $periodeWfoId): array
+    {
+        if (empty($tanggalList)) {
+            return [];
+        }
+
+        $ruangans = Ruangan::where('status', 'tersedia')
+            ->orderBy('kapasitas')
+            ->orderBy('id')
+            ->get();
+
+        if ($ruangans->isEmpty()) {
+            return [];
+        }
+
+        $seenDays = [];
+        $firstWeekDates = [];
+        foreach ($tanggalList as $tanggal) {
+            $namaHari = $this->namaHariIndonesia($tanggal);
+            if (! isset($seenDays[$namaHari]) && in_array($namaHari, self::HARI_KERJA, true)) {
+                $seenDays[$namaHari] = true;
+                $firstWeekDates[] = $tanggal;
+            }
+        }
+
+        $dayPatternMap = [];
+        foreach ($firstWeekDates as $tanggal) {
+            $namaHari = $this->namaHariIndonesia($tanggal);
+
+            $timIds = JadwalWfo::where('periode_wfo_id', $periodeWfoId)
+                ->where('hari', $namaHari)
+                ->whereHas('tim', fn ($q) => $q->where('status', 'active')->whereNull('deleted_at'))
+                ->pluck('tim_id');
+
+            // Urutkan tim berdasarkan personil aktif terbanyak (Best Fit Decreasing)
+            $timWithSize = $timIds->map(fn (int $timId): array => [
+                'tim_id' => $timId,
+                'attendance' => $this->hitungExpectedAttendance($timId),
+            ])->sortByDesc('attendance')->values();
+
+            $ruanganCapacityUsed = [];
+            $ruanganTeamCount = [];
+
+            foreach ($timWithSize as $entry) {
+                $timId = $entry['tim_id'];
+                $attendance = $entry['attendance'];
+
+                $candidates = $ruangans->map(function (Ruangan $r) use ($ruanganCapacityUsed, $ruanganTeamCount): array {
+                    $used = $ruanganCapacityUsed[$r->id] ?? 0;
+                    $teams = $ruanganTeamCount[$r->id] ?? 0;
+
+                    return [
+                        'ruangan' => $r,
+                        'sisa' => $r->kapasitas - $used,
+                        'teams' => $teams,
+                    ];
+                });
+
+                // Tier 1: Kosong & muat -> waste terkecil
+                $picked = $candidates
+                    ->filter(fn (array $c): bool => $c['teams'] === 0 && $c['sisa'] >= $attendance)
+                    ->sortBy(fn (array $c): array => [$c['sisa'] - $attendance, $c['ruangan']->id])
+                    ->first();
+
+                // Tier 2: Berbagi (< MAX_TIM_PER_RUANGAN) & muat -> waste terkecil
+                if (! $picked) {
+                    $picked = $candidates
+                        ->filter(fn (array $c): bool => $c['teams'] > 0 && $c['teams'] < self::MAX_TIM_PER_RUANGAN && $c['sisa'] >= $attendance)
+                        ->sortBy(fn (array $c): array => [$c['sisa'] - $attendance, $c['ruangan']->id])
+                        ->first();
+                }
+
+                // Tier 3: Fallback < MAX_TIM_PER_RUANGAN -> defisit terkecil (sisa terbesar)
+                if (! $picked) {
+                    $picked = $candidates
+                        ->filter(fn (array $c): bool => $c['teams'] < self::MAX_TIM_PER_RUANGAN)
+                        ->sortBy(fn (array $c): array => [-$c['sisa'], $c['teams'], $c['ruangan']->id])
+                        ->first();
+                }
+
+                // Tier 4: Extreme overflow fallback -> tim tersedikit, sisa terbesar
+                if (! $picked) {
+                    $picked = $candidates
+                        ->sortBy(fn (array $c): array => [$c['teams'], -$c['sisa'], $c['ruangan']->id])
+                        ->first();
+                }
+
+                /** @var Ruangan $ruanganTerpilih */
+                $ruanganTerpilih = $picked['ruangan'];
+
+                $dayPatternMap[$namaHari][] = [
+                    'tim_id' => $timId,
+                    'ruangan_id' => $ruanganTerpilih->id,
+                    'expected_attendance' => $attendance,
+                ];
+
+                $ruanganCapacityUsed[$ruanganTerpilih->id] = ($ruanganCapacityUsed[$ruanganTerpilih->id] ?? 0) + $attendance;
+                $ruanganTeamCount[$ruanganTerpilih->id] = ($ruanganTeamCount[$ruanganTerpilih->id] ?? 0) + 1;
+            }
+        }
+
+        $hasil = [];
+        foreach ($tanggalList as $tanggal) {
+            $namaHari = $this->namaHariIndonesia($tanggal);
+            if (! isset($dayPatternMap[$namaHari])) {
+                continue;
+            }
+
+            foreach ($dayPatternMap[$namaHari] as $item) {
+                $hasil[] = [
+                    'tim_id' => $item['tim_id'],
+                    'ruangan_id' => $item['ruangan_id'],
+                    'tanggal' => $tanggal->toDateString(),
+                    'expected_attendance' => $item['expected_attendance'],
+                ];
+            }
+        }
+
+        return $hasil;
+    }
+
+    /**
+     * Pilih 1 ruangan optimal untuk sebuah tim pada SATU tanggal representatif
+     * (menghindari bug akumulasi SUM kapasitas lintas seluruh minggu).
+     */
+    public function pilihRuanganUntukSatuHari(string $tanggal, int $expectedAttendance, ?int $excludeTimId = null): ?Ruangan
+    {
+        $ruangans = Ruangan::where('status', 'tersedia')->orderBy('id')->get();
+        if ($ruangans->isEmpty()) {
+            return null;
+        }
+
+        $existing = AlokasiRuangan::forDate($tanggal)
+            ->when($excludeTimId !== null, fn ($q) => $q->where('tim_id', '!=', $excludeTimId))
+            ->whereHas('tim', fn ($q) => $q->where('status', 'active')->whereNull('deleted_at'))
+            ->get();
+
+        $ruanganCapacityUsed = [];
+        $ruanganTeamCount = [];
+
+        foreach ($existing as $alloc) {
+            $attendance = $alloc->expected_attendance > 0
+                ? (int) $alloc->expected_attendance
+                : $this->hitungExpectedAttendance($alloc->tim_id);
+            $ruanganCapacityUsed[$alloc->ruangan_id] = ($ruanganCapacityUsed[$alloc->ruangan_id] ?? 0) + $attendance;
+            $ruanganTeamCount[$alloc->ruangan_id] = ($ruanganTeamCount[$alloc->ruangan_id] ?? 0) + 1;
+        }
+
+        return $this->pilihRuangan($ruangans, [], $ruanganCapacityUsed, $ruanganTeamCount, $expectedAttendance);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -621,60 +876,75 @@ class LraScheduler
     }
 
     /**
-     * Pilih ruangan LRA yang belum penuh kapasitasnya.
-     *
-     * Jika ada ruangan dengan sisa kapasitas >= expectedAttendance, utamakan itu.
-     * Jika semua ruangan tidak cukup kapasitasnya, cari sisa kapasitas terbesar (paling sedikit defisitnya).
+     * Pilih ruangan Fair/LRA dengan aturan 4-Tier & batas MAX_TIM_PER_RUANGAN.
      *
      * @param  Collection<int, Ruangan>  $ruangans
-     * @param  array<int, int>  $counter  [ruangan_id => count]
-     * @param  array<int, int>  $ruanganCapacityUsed  [ruangan_id => used_capacity]
-     * @param  int  $expectedAttendance
+     * @param  array<int, int>  $counter
+     * @param  array<int, int>  $ruanganCapacityUsed
+     * @param  array<int, int>  $ruanganTeamCount
      */
     private function pilihRuangan(
         Collection $ruangans,
         array $counter,
         array $ruanganCapacityUsed,
+        array $ruanganTeamCount,
         int $expectedAttendance = 0
     ): ?Ruangan {
         if ($ruangans->isEmpty()) {
             return null;
         }
 
-        // Tambahkan atribut sisa kapasitas pada setiap ruangan saat ini
-        $mappedRuangans = $ruangans->map(function ($r) use ($ruanganCapacityUsed) {
+        $candidates = $ruangans->map(function (Ruangan $r) use ($ruanganCapacityUsed, $ruanganTeamCount): array {
             $used = $ruanganCapacityUsed[$r->id] ?? 0;
-            $r->sisa_kapasitas = $r->kapasitas - $used;
-            return $r;
+            $teams = $ruanganTeamCount[$r->id] ?? 0;
+
+            return [
+                'ruangan' => $r,
+                'sisa' => $r->kapasitas - $used,
+                'teams' => $teams,
+            ];
         });
 
-        if ($expectedAttendance > 0) {
-            // Filter ruangan yang masih memiliki sisa kapasitas cukup
-            $suitableRooms = $mappedRuangans->filter(fn ($r) => $r->sisa_kapasitas >= $expectedAttendance);
-
-            if ($suitableRooms->isNotEmpty()) {
-                // Apply LRA (Least Recently Assigned) pada ruangan yang cukup
-                return $suitableRooms
-                    ->shuffle() // Tie-breaker
-                    ->sortBy(fn ($r) => $counter[$r->id] ?? 0)
-                    ->first();
-            }
-
-            // Fallback: Jika tidak ada yang cukup, pilih ruangan yang memiliki sisa kapasitas paling besar
-            // meskipun akan overcapacity, ini akan meminimalkan seberapa jauh dia melebihi batas.
-            return $mappedRuangans
-                ->sortByDesc('sisa_kapasitas')
-                ->first();
+        // Tier 1: Ruangan kosong (0 tim) & kapasitas cukup
+        $tier1 = $candidates->filter(
+            fn (array $c): bool => $c['teams'] === 0 && ($expectedAttendance === 0 || $c['sisa'] >= $expectedAttendance)
+        );
+        if ($tier1->isNotEmpty()) {
+            return $tier1->shuffle()
+                ->sortBy(fn (array $c): int => $counter[$c['ruangan']->id] ?? 0)
+                ->first()['ruangan'];
         }
 
-        // No capacity constraint (legacy behavior)
-        // Just pick one based on LRA that isn't fully used if possible, but fallback to LRA purely
-        $unused = $mappedRuangans->filter(fn ($r) => ($ruanganCapacityUsed[$r->id] ?? 0) == 0);
-        if ($unused->isNotEmpty()) {
-            return $unused->shuffle()->sortBy(fn ($r) => $counter[$r->id] ?? 0)->first();
+        // Tier 2: Ruangan terisi < MAX_TIM_PER_RUANGAN & sisa kapasitas cukup
+        $tier2 = $candidates->filter(
+            fn (array $c): bool => $c['teams'] > 0
+                && $c['teams'] < self::MAX_TIM_PER_RUANGAN
+                && ($expectedAttendance === 0 || $c['sisa'] >= $expectedAttendance)
+        );
+        if ($tier2->isNotEmpty()) {
+            return $tier2->shuffle()
+                ->sortBy(fn (array $c): int => $counter[$c['ruangan']->id] ?? 0)
+                ->first()['ruangan'];
         }
 
-        return $mappedRuangans->shuffle()->sortBy(fn ($r) => $counter[$r->id] ?? 0)->first();
+        // Tier 3: Best-effort fallback di antara ruangan yang masih < MAX_TIM_PER_RUANGAN
+        $tier3 = $candidates->filter(fn (array $c): bool => $c['teams'] < self::MAX_TIM_PER_RUANGAN);
+        if ($tier3->isNotEmpty()) {
+            return $tier3->sortBy(fn (array $c): array => [
+                -$c['sisa'],
+                $c['teams'],
+                $counter[$c['ruangan']->id] ?? 0,
+                $c['ruangan']->id,
+            ])->first()['ruangan'];
+        }
+
+        // Tier 4: Extreme overflow fallback jika semua ruangan sudah >= MAX_TIM_PER_RUANGAN
+        return $candidates->sortBy(fn (array $c): array => [
+            $c['teams'],
+            -$c['sisa'],
+            $counter[$c['ruangan']->id] ?? 0,
+            $c['ruangan']->id,
+        ])->first()['ruangan'];
     }
 
     /**
@@ -682,15 +952,7 @@ class LraScheduler
      */
     public function namaHariIndonesia(Carbon $tanggal): string
     {
-        return match ($tanggal->dayOfWeekIso) {
-            1 => 'senin',
-            2 => 'selasa',
-            3 => 'rabu',
-            4 => 'kamis',
-            5 => 'jumat',
-            6 => 'sabtu',
-            default => '',
-        };
+        return self::ISO_TO_HARI[$tanggal->dayOfWeekIso] ?? '';
     }
 
     /**
@@ -704,7 +966,7 @@ class LraScheduler
         $current = $mulai->copy();
 
         while ($current->lte($selesai)) {
-            if (!in_array($current->dayOfWeekIso, [6, 7])) { // bukan Sabtu dan Minggu
+            if (! in_array($current->dayOfWeekIso, [6, 7])) { // bukan Sabtu dan Minggu
                 $list[] = $current->copy();
             }
             $current->addDay();

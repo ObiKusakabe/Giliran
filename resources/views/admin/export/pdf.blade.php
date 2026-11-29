@@ -364,10 +364,9 @@
         $rabuList   = $jadwalWfo['rabu']   ?? collect();
         $kamisList  = $jadwalWfo['kamis']  ?? collect();
         $jumatList  = $jadwalWfo['jumat']  ?? collect();
-        $sabtuList  = $jadwalWfo['sabtu']  ?? collect();
 
         $maxRow1 = max($seninList->count(), $selasaList->count(), $rabuList->count(), 6);
-        $maxRow2 = max($kamisList->count(), $jumatList->count(), $sabtuList->count(), 6);
+        $maxRow2 = max($kamisList->count(), $jumatList->count(), 6);
     @endphp
 
     {{-- Bagian 1: SENIN, SELASA, RABU --}}
@@ -390,13 +389,12 @@
         </tbody>
     </table>
 
-    {{-- Bagian 2: KAMIS, JUM'AT, SABTU --}}
+    {{-- Bagian 2: KAMIS, JUM'AT --}}
     <table class="table-cyan">
         <thead>
             <tr>
-                <th style="width: 33.33%;">KAMIS</th>
-                <th style="width: 33.33%;">JUM'AT</th>
-                <th style="width: 33.33%;">SABTU</th>
+                <th style="width: 50%;">KAMIS</th>
+                <th style="width: 50%;">JUM'AT</th>
             </tr>
         </thead>
         <tbody>
@@ -404,7 +402,6 @@
                 <tr>
                     <td>{{ $kamisList[$i]->tim->nama_tim ?? '' }}</td>
                     <td>{{ $jumatList[$i]->tim->nama_tim ?? '' }}</td>
-                    <td>{{ $sabtuList[$i]->tim->nama_tim ?? '' }}</td>
                 </tr>
             @endfor
         </tbody>
@@ -714,17 +711,17 @@
     @foreach ($alokasiByWeek as $startOfWeekStr => $weekAllocations)
         @php
             $weekStart = \Carbon\Carbon::parse($startOfWeekStr);
-            $weekEnd = $weekStart->copy()->addDays(5);
+            $weekEnd = $weekStart->copy()->addDays(4);
             $daysInWeek = [];
-            for ($d = 0; $d < 6; $d++) {
+            for ($d = 0; $d < 5; $d++) {
                 $daysInWeek[] = $weekStart->copy()->addDays($d);
             }
 
-            // Map: [ruangan_id][tanggal] => alloc
+            // Map: [ruangan_id][tanggal] => array of alloc
             $matrixAlloc = [];
             foreach ($weekAllocations as $alloc) {
                 $tglStr = \Carbon\Carbon::parse($alloc->tanggal)->toDateString();
-                $matrixAlloc[$alloc->ruangan_id][$tglStr] = $alloc;
+                $matrixAlloc[$alloc->ruangan_id][$tglStr][] = $alloc;
             }
         @endphp
 
@@ -754,9 +751,9 @@
         <table class="table-cyan">
             <thead>
                 <tr>
-                    <th style="width: 22%;">Ruangan</th>
+                    <th style="width: 25%;">Ruangan</th>
                     @foreach ($daysInWeek as $day)
-                        <th style="width: 13%; text-align: center;">
+                        <th style="width: 15%; text-align: center;">
                             {{ $day->translatedFormat('l') }}<br>
                             <span style="font-size: 7.5pt; font-weight: normal; opacity: 0.9;">{{ $day->translatedFormat('d M') }}</span>
                         </th>
@@ -768,21 +765,40 @@
                     <tr>
                         <td style="font-weight: bold; vertical-align: middle; background: #f8fafc;">
                             {{ $ruang->nama_ruangan }}<br>
+                            @if ($ruang->lokasi_gedung)
+                                <span style="font-size: 7pt; font-weight: normal; color: #64748b;">{{ $ruang->lokasi_gedung }}</span><br>
+                            @endif
                             <span style="font-size: 7.5pt; font-weight: normal; color: #555;">Kapasitas: {{ $ruang->kapasitas }} org</span>
                         </td>
                         @foreach ($daysInWeek as $day)
                             @php
                                 $dayStr = $day->toDateString();
-                                $item = $matrixAlloc[$ruang->id][$dayStr] ?? null;
+                                $items = $matrixAlloc[$ruang->id][$dayStr] ?? [];
+                                $totalOrang = 0;
+                                foreach ($items as $it) {
+                                    $totalOrang += (int) ($it->expected_attendance ?? 0);
+                                }
+                                $isOver = $ruang->kapasitas > 0 && $totalOrang > $ruang->kapasitas;
                             @endphp
                             <td style="text-align: center; vertical-align: middle; font-size: 8pt; padding: 4px;">
-                                @if ($item && $item->tim)
-                                    <div style="font-weight: bold; color: #1e3a8a;">
-                                        {{ $item->tim->nama_tim }}
-                                    </div>
-                                    @if ($item->expected_attendance)
-                                        <div style="font-size: 7pt; color: #555;">
-                                            {{ $item->expected_attendance }} org
+                                @if (! empty($items))
+                                    @foreach ($items as $idx => $item)
+                                        @if ($item && $item->tim)
+                                            <div style="{{ $idx > 0 ? 'margin-top: 3px; padding-top: 3px; border-top: 1px dashed #cbd5e1;' : '' }}">
+                                                <div style="font-weight: bold; color: #1e3a8a;">
+                                                    {{ $item->tim->nama_tim }}
+                                                </div>
+                                                @if ($item->expected_attendance)
+                                                    <div style="font-size: 7pt; color: #555;">
+                                                        {{ $item->expected_attendance }} org
+                                                    </div>
+                                                @endif
+                                            </div>
+                                        @endif
+                                    @endforeach
+                                    @if ($isOver)
+                                        <div style="margin-top: 3px; font-size: 6.5pt; font-weight: bold; color: #b91c1c;">
+                                            Over: {{ $totalOrang }}/{{ $ruang->kapasitas }} org
                                         </div>
                                     @endif
                                 @else

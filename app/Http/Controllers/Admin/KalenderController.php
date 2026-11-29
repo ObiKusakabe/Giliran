@@ -8,6 +8,7 @@ use App\Models\JadwalAdzanKitab;
 use App\Models\JadwalBriefing;
 use App\Models\JadwalWfo;
 use App\Models\PeriodeWfo;
+use App\Services\LraScheduler;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -62,7 +63,7 @@ class KalenderController extends Controller
                 }
 
                 $wfoList = $wfoQuery->get()->groupBy('periode_wfo_id');
-                $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu'];
+                $namaHariIndo = LraScheduler::HARI_KERJA;
 
                 foreach ($periodeList as $periode) {
                     $jadwalsInPeriode = $wfoList->get($periode->id, collect());
@@ -78,7 +79,7 @@ class KalenderController extends Controller
 
                     while ($cur->lte($limit)) {
                         $dayOfWeek = $cur->dayOfWeekIso; // 1=Senin .. 7=Minggu
-                        if ($dayOfWeek <= 6) {
+                        if ($dayOfWeek <= 5) {
                             $hariKode = $namaHariIndo[$dayOfWeek - 1] ?? null;
                             $matching = $jadwalsInPeriode->where('hari', $hariKode);
 
@@ -186,8 +187,9 @@ class KalenderController extends Controller
 
         // ── 4. Alokasi Ruangan ─────────────────────────────────────
         if (empty($jenis) || $jenis === 'all' || $jenis === 'ruangan') {
-            $ruanganQuery = AlokasiRuangan::with('tim', 'ruangan')
-                ->whereBetween('tanggal', [$startDate->toDateString(), $endDate->toDateString()]);
+            $ruanganQuery = AlokasiRuangan::with(['tim', 'ruangan' => fn ($q) => $q->withTrashed()])
+                ->whereHas('tim')
+                ->betweenDates($startDate, $endDate);
 
             if ($timId) {
                 $ruanganQuery->where('tim_id', $timId);
@@ -205,8 +207,10 @@ class KalenderController extends Controller
                     'extendedProps' => [
                         'jenis' => 'ruangan',
                         'ruangan' => $j->ruangan?->nama_ruangan,
+                        'lokasi_gedung' => $j->ruangan?->lokasi_gedung,
                         'tim' => $j->tim?->nama_tim,
                         'kapasitas' => $j->ruangan?->kapasitas,
+                        'expected_attendance' => $j->expected_attendance,
                         'jadwal_id' => $j->id,
                     ],
                 ]);

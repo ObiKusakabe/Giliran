@@ -262,24 +262,36 @@ new #[Title('Generate Jadwal')] #[Layout('layouts.admin')] class extends Compone
             }
         }
 
-        // FASE 4.4 - Task #6: Capacity validation warnings
-        $ruanganKapasitasMap = \App\Models\Ruangan::pluck('kapasitas', 'id');
-        foreach ($this->previewRuangan as $r) {
-            $kapasitas = $r['kapasitas'] ?? $ruanganKapasitasMap[$r['ruangan_id']] ?? 0;
-            $expected = $r['expected_attendance'] ?? 0;
-            
-            if ($expected > $kapasitas) {
-                $timNama = \App\Models\Tim::find($r['tim_id'])?->nama_tim ?? 'Tim #'.$r['tim_id'];
-                $ruanganNama = \App\Models\Ruangan::find($r['ruangan_id'])?->nama_ruangan ?? 'Ruangan #'.$r['ruangan_id'];
-                $this->warnings[] = '⚠️ Overflow: '.$timNama.' ('.$expected.' personil) dialokasikan ke '
-                    .$ruanganNama.' (kapasitas '.$kapasitas.') pada '
-                    .Carbon::parse($r['tanggal'])->format('d/m/Y').' — ruangan terlalu kecil!';
-            } elseif ($expected > 0 && ($expected / $kapasitas) < 0.5) {
-                // Underutilized warning (optional, bisa di-comment jika terlalu banyak)
-                // $timNama = \App\Models\Tim::find($r['tim_id'])?->nama_tim ?? 'Tim #'.$r['tim_id'];
-                // $ruanganNama = \App\Models\Ruangan::find($r['ruangan_id'])?->nama_ruangan ?? 'Ruangan #'.$r['ruangan_id'];
-                // $this->warnings[] = 'ℹ️ Underutilized: '.$timNama.' ('.$expected.' personil) di '
-                //     .$ruanganNama.' (kapasitas '.$kapasitas.') — utilitas hanya '.round(($expected/$kapasitas)*100).'%';
+        // FASE 4.4 - Task #6: Capacity validation warnings (agregat per ruangan + tanggal, 1x per ruangan+hari)
+        $ruanganMap = \App\Models\Ruangan::all()->keyBy('id');
+        $timMap = \App\Models\Tim::all()->keyBy('id');
+        $warnedRoomDay = [];
+
+        $groupedAlloc = collect($this->previewRuangan)->groupBy(
+            fn (array $r): string => $r['ruangan_id'].'_'.$r['tanggal']
+        );
+
+        foreach ($groupedAlloc as $items) {
+            $first = $items->first();
+            $ruanganId = $first['ruangan_id'];
+            $tanggal = Carbon::parse($first['tanggal']);
+            $hariKode = $scheduler->namaHariIndonesia($tanggal);
+            $warnKey = $ruanganId.'_'.$hariKode;
+
+            if (isset($warnedRoomDay[$warnKey])) {
+                continue;
+            }
+
+            $ruangan = $ruanganMap->get($ruanganId);
+            $kapasitas = (int) ($ruangan?->kapasitas ?? $first['kapasitas'] ?? 0);
+            $totalExpected = (int) $items->sum(fn (array $r): int => (int) ($r['expected_attendance'] ?? 0));
+
+            if ($kapasitas > 0 && $totalExpected > $kapasitas) {
+                $warnedRoomDay[$warnKey] = true;
+                $timNames = $items->map(fn (array $r): string => $timMap->get($r['tim_id'])?->nama_tim ?? 'Tim #'.$r['tim_id'])->implode(', ');
+                $ruanganNama = $ruangan?->nama_ruangan ?? 'Ruangan #'.$ruanganId;
+                $this->warnings[] = '⚠️ Overflow setiap '.ucfirst($hariKode).': '.$timNames.' (total '.$totalExpected.' personil) di '
+                    .$ruanganNama.' (kapasitas '.$kapasitas.') — melebihi kapasitas ruangan.';
             }
         }
 
@@ -290,36 +302,54 @@ new #[Title('Generate Jadwal')] #[Layout('layouts.admin')] class extends Compone
     {
         if (! $this->sudahPreview) {
             Flux::toast(variant: 'danger', text: 'Jalankan preview terlebih dahulu.');
+
             return;
         }
 
-        $mulai   = Carbon::parse($this->tanggalMulai)->toDateString();
+        $mulai = Carbon::parse($this->tanggalMulai)->toDateString();
         $selesai = Carbon::parse($this->tanggalSelesai)->toDateString();
 
-        DB::transaction(function () use ($mulai, $selesai) {
-            // Bersihkan jadwal lama pada rentang tanggal tersebut agar tidak terjadi duplikasi saat generate ulang
-            JadwalAdzanKitab::whereBetween('tanggal', [$mulai, $selesai])->delete();
-            JadwalBriefing::whereBetween('tanggal', [$mulai, $selesai])->delete();
-            AlokasiRuangan::whereBetween('tanggal', [$mulai, $selesai])->delete();
+        $isAll = $this->selectedMode === 'periode_baru';
+        $saveAdzan = $isAll || in_array('adzan', $this->selectedJadwal, true) || in_array('kajian', $this->selectedJadwal, true);
+        $saveBriefing = $isAll || in_array('briefing_notulen', $this->selectedJadwal, true) || in_array('briefing_moderator', $this->selectedJadwal, true) || in_array('briefing_doa', $this->selectedJadwal, true);
+        $saveRuangan = $isAll || in_array('ruangan', $this->selectedJadwal, true);
 
-            // Bulk insert — GEN-08: tersimpan permanen
-            if (! empty($this->previewAdzan)) {
-                JadwalAdzanKitab::insert($this->previewAdzan);
+        DB::transaction(function () use ($mulai, $selesai, $saveAdzan, $saveBriefing, $saveRuangan): void {
+            if ($saveAdzan) {
+                JadwalAdzanKitab::whereDate('tanggal', '>=', $mulai)
+                    ->whereDate('tanggal', '<=', $selesai)
+                    ->delete();
+
+                if (! empty($this->previewAdzan)) {
+                    JadwalAdzanKitab::insert($this->previewAdzan);
+                }
             }
 
-            if (! empty($this->previewBriefing)) {
-                JadwalBriefing::insert($this->previewBriefing);
+            if ($saveBriefing) {
+                JadwalBriefing::whereDate('tanggal', '>=', $mulai)
+                    ->whereDate('tanggal', '<=', $selesai)
+                    ->delete();
+
+                if (! empty($this->previewBriefing)) {
+                    JadwalBriefing::insert($this->previewBriefing);
+                }
             }
 
-            if (! empty($this->previewRuangan)) {
-                $ruanganDates = collect($this->previewRuangan)->pluck('tanggal')->unique()->values()->all();
-                AlokasiRuangan::whereIn('tanggal', $ruanganDates)->delete();
+            if ($saveRuangan) {
+                AlokasiRuangan::betweenDates($mulai, $selesai)->delete();
 
-                $cleanRuangan = array_map(function ($row) {
-                    unset($row['kapasitas']);
-                    return $row;
-                }, $this->previewRuangan);
-                AlokasiRuangan::insert($cleanRuangan);
+                if (! empty($this->previewRuangan)) {
+                    $now = now();
+                    $cleanRuangan = array_map(fn (array $row): array => [
+                        'tim_id' => $row['tim_id'],
+                        'ruangan_id' => $row['ruangan_id'],
+                        'tanggal' => $row['tanggal'],
+                        'expected_attendance' => (int) ($row['expected_attendance'] ?? 0),
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ], $this->previewRuangan);
+                    AlokasiRuangan::insert($cleanRuangan);
+                }
             }
         });
 
@@ -676,28 +706,48 @@ new #[Title('Generate Jadwal')] #[Layout('layouts.admin')] class extends Compone
                         <p class="text-sm text-zinc-400">Tidak ada alokasi ruangan untuk rentang ini.</p>
                     @else
                         @php
-                            // Group by ruangan_id, then by tanggal
+                            $scheduler = app(\App\Services\LraScheduler::class);
                             $groupedByRuangan = collect($previewRuangan)->groupBy('ruangan_id');
-                            
-                            // Generate full week range (Senin-Jumat) dari tanggal pertama yang ada di data
-                            $firstDate = collect($previewRuangan)->pluck('tanggal')->sort()->first();
-                            $startOfWeek = \Carbon\Carbon::parse($firstDate)->startOfWeek(\Carbon\Carbon::MONDAY);
-                            
-                            // Generate 5 hari (Senin-Jumat)
-                            $allDates = collect();
-                            for ($i = 0; $i < 5; $i++) {
-                                $allDates->push($startOfWeek->copy()->addDays($i)->toDateString());
+                            $ruanganMap = \App\Models\Ruangan::whereIn('id', $groupedByRuangan->keys())->get()->keyBy('id');
+                            $timMap = \App\Models\Tim::whereIn('id', collect($previewRuangan)->pluck('tim_id')->unique())->get()->keyBy('id');
+
+                            $repDatesMap = $this->periodeAktif
+                                ? $scheduler->getRepresentativeWeekDates($this->periodeAktif)
+                                : array_fill_keys(\App\Services\LraScheduler::HARI_KERJA, null);
+
+                            // Fallback ke kemunculan pertama per ISO weekday di previewRuangan
+                            foreach (collect($previewRuangan)->pluck('tanggal')->unique()->sort() as $tglStr) {
+                                $hariKode = \App\Services\LraScheduler::ISO_TO_HARI[\Carbon\Carbon::parse($tglStr)->dayOfWeekIso] ?? null;
+                                if ($hariKode && empty($repDatesMap[$hariKode])) {
+                                    $repDatesMap[$hariKode] = $tglStr;
+                                }
                             }
-                            
-                            // Helper untuk nama hari Indonesia
-                            $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'minggu'];
+
+                            $allDates = collect(\App\Services\LraScheduler::HARI_KERJA)->map(fn (string $kode): array => [
+                                'kode' => $kode,
+                                'nama' => ucfirst($kode),
+                                'tanggal' => $repDatesMap[$kode] ?? null,
+                            ]);
+
+                            $colors = [
+                                'bg-[#3B71CA] dark:bg-[#3B71CA] text-white border-[#2d5db3] dark:border-[#2d5db3]',
+                                'bg-red-500 dark:bg-red-600 text-white border-red-600 dark:border-red-700',
+                                'bg-green-500 dark:bg-green-600 text-white border-green-600 dark:border-green-700',
+                                'bg-amber-400 dark:bg-amber-500 text-zinc-900 dark:text-zinc-900 border-amber-500 dark:border-amber-600',
+                                'bg-purple-500 dark:bg-purple-600 text-white border-purple-600 dark:border-purple-700',
+                                'bg-stone-600 dark:bg-stone-700 text-white border-stone-700 dark:border-stone-800',
+                                'bg-pink-500 dark:bg-pink-600 text-white border-pink-600 dark:border-pink-700',
+                                'bg-slate-700 dark:bg-slate-800 text-white border-slate-800 dark:border-slate-900',
+                                'bg-orange-500 dark:bg-orange-600 text-white border-orange-600 dark:border-orange-700',
+                                'bg-emerald-500 dark:bg-emerald-600 text-white border-emerald-600 dark:border-emerald-700',
+                            ];
                         @endphp
 
                         <div class="overflow-x-auto border border-zinc-200 dark:border-zinc-700 rounded-lg">
                             <table class="w-full text-left border-separate border-spacing-0" style="min-width: 900px;">
                                 <colgroup>
                                     <col style="width: 200px; min-width: 200px;">
-                                    @foreach ($allDates as $date)
+                                    @foreach ($allDates as $dayMeta)
                                         <col style="width: 140px; min-width: 140px;">
                                     @endforeach
                                 </colgroup>
@@ -712,16 +762,14 @@ new #[Title('Generate Jadwal')] #[Layout('layouts.admin')] class extends Compone
                                             </div>
                                         </th>
                                         {{-- Kolom Tanggal --}}
-                                        @foreach ($allDates as $date)
+                                        @foreach ($allDates as $dayMeta)
                                             @php
-                                                $carbonDate = \Carbon\Carbon::parse($date);
-                                                $dayOfWeek = $carbonDate->dayOfWeekIso - 1; // 0 = Senin, 5 = Sabtu
-                                                $dayName = ucfirst($namaHariIndo[$dayOfWeek] ?? $carbonDate->translatedFormat('D'));
-                                                $dateLabel = $carbonDate->translatedFormat('d M');
-                                                $isToday = $carbonDate->isToday();
+                                                $carbonDate = $dayMeta['tanggal'] ? \Carbon\Carbon::parse($dayMeta['tanggal']) : null;
+                                                $dateLabel = $carbonDate ? $carbonDate->translatedFormat('d M') : '—';
+                                                $isToday = $carbonDate ? $carbonDate->isToday() : false;
                                             @endphp
                                             <th class="p-3.5 text-center border-b border-r border-zinc-200 dark:border-zinc-800 select-none relative z-20 bg-zinc-100 dark:bg-zinc-900 {{ $isToday ? '!bg-blue-50/90 dark:!bg-blue-950/50 text-blue-600 dark:text-blue-400' : '' }}">
-                                                <div class="font-bold text-sm">{{ $dayName }}</div>
+                                                <div class="font-bold text-sm">{{ $dayMeta['nama'] }}</div>
                                                 <div class="text-[11px] font-normal opacity-80 mt-0.5">{{ $dateLabel }}</div>
                                             </th>
                                         @endforeach
@@ -731,9 +779,9 @@ new #[Title('Generate Jadwal')] #[Layout('layouts.admin')] class extends Compone
                                 <tbody class="text-sm">
                                     @foreach ($groupedByRuangan as $ruanganId => $alokasis)
                                         @php
-                                            $ruangan = \App\Models\Ruangan::find($ruanganId);
-                                            // Index alokasi by tanggal untuk lookup cepat
-                                            $alokasiByDate = $alokasis->keyBy('tanggal');
+                                            $ruangan = $ruanganMap->get($ruanganId);
+                                            $alokasiByDate = $alokasis->groupBy('tanggal');
+                                            $roomKapasitas = (int) ($ruangan?->kapasitas ?? 0);
                                         @endphp
                                         <tr class="hover:bg-zinc-50/40 dark:hover:bg-zinc-900/20 transition-colors">
                                             {{-- Ruangan Info Cell (Sticky Left) --}}
@@ -741,62 +789,61 @@ new #[Title('Generate Jadwal')] #[Layout('layouts.admin')] class extends Compone
                                                 <div class="font-semibold text-sm text-zinc-900 dark:text-zinc-100 leading-snug break-words">
                                                     {{ $ruangan->nama_ruangan ?? '—' }}
                                                 </div>
+                                                @if ($ruangan?->lokasi_gedung)
+                                                    <div class="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+                                                        {{ $ruangan->lokasi_gedung }}
+                                                    </div>
+                                                @endif
                                                 <div class="flex items-center gap-1.5 mt-2">
                                                     <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-zinc-100 dark:bg-zinc-700/60 text-zinc-600 dark:text-zinc-300 text-xs font-medium border border-zinc-200/80 dark:border-zinc-700/80 whitespace-nowrap shadow-2xs">
                                                         <flux:icon icon="users" class="size-3.5 text-zinc-400 shrink-0" />
-                                                        <span>{{ $ruangan->kapasitas ?? 0 }} orang</span>
+                                                        <span>{{ $roomKapasitas }} orang</span>
                                                     </span>
                                                 </div>
                                             </td>
 
                                             {{-- Daily Cells --}}
-                                            @foreach ($allDates as $date)
+                                            @foreach ($allDates as $dayMeta)
                                                 @php
-                                                    $carbonDate = \Carbon\Carbon::parse($date);
-                                                    $isToday = $carbonDate->isToday();
+                                                    $date = $dayMeta['tanggal'];
+                                                    $isToday = $date ? \Carbon\Carbon::parse($date)->isToday() : false;
+                                                    $cellAllocs = $date ? ($alokasiByDate->get($date) ?? collect()) : collect();
+                                                    $totalExpected = (int) $cellAllocs->sum(fn ($r): int => (int) ($r['expected_attendance'] ?? 0));
+                                                    $cellOverCapacity = $roomKapasitas > 0 && $totalExpected > $roomKapasitas;
                                                 @endphp
                                                 <td class="p-2 border-b border-r border-zinc-200 dark:border-zinc-800 align-top transition-colors {{ $isToday ? 'bg-[#3B71CA]/5 dark:bg-[#3B71CA]/5' : '' }}">
-                                                    @if ($alokasiByDate->has($date))
-                                                        @php
-                                                            $row = $alokasiByDate[$date];
-                                                            $tim = \App\Models\Tim::find($row['tim_id']);
-                                                            $kapasitas = $row['kapasitas'] ?? $ruangan?->kapasitas ?? 0;
-                                                            $expected = $row['expected_attendance'] ?? 0;
-                                                            $utilization = $kapasitas > 0 ? round(($expected / $kapasitas) * 100) : 0;
-                                                            $isOverCapacity = $expected > $kapasitas;
-                                                            
-                                                            // Tim color - SAMA dengan alokasi-ruangan page
-                                                            $colors = [
-                                                                'bg-[#3B71CA] dark:bg-[#3B71CA] text-white border-[#2d5db3] dark:border-[#2d5db3]',
-                                                                'bg-red-500 dark:bg-red-600 text-white border-red-600 dark:border-red-700',
-                                                                'bg-green-500 dark:bg-green-600 text-white border-green-600 dark:border-green-700',
-                                                                'bg-amber-400 dark:bg-amber-500 text-zinc-900 dark:text-zinc-900 border-amber-500 dark:border-amber-600',
-                                                                'bg-purple-500 dark:bg-purple-600 text-white border-purple-600 dark:border-purple-700',
-                                                                'bg-stone-600 dark:bg-stone-700 text-white border-stone-700 dark:border-stone-800',
-                                                                'bg-pink-500 dark:bg-pink-600 text-white border-pink-600 dark:border-pink-700',
-                                                                'bg-slate-700 dark:bg-slate-800 text-white border-slate-800 dark:border-slate-900',
-                                                                'bg-orange-500 dark:bg-orange-600 text-white border-orange-600 dark:border-orange-700',
-                                                                'bg-emerald-500 dark:bg-emerald-600 text-white border-emerald-600 dark:border-emerald-700',
-                                                            ];
-                                                            $colorClass = $colors[($row['tim_id'] - 1) % count($colors)];
-                                                        @endphp
-                                                        
-                                                        <div class="p-2.5 rounded-xl border shadow-xs hover:shadow-md transition-all {{ $colorClass }}">
-                                                            <div class="min-w-0">
-                                                                <div class="font-semibold text-xs truncate leading-tight">{{ $tim?->nama_tim ?? '—' }}</div>
-                                                                
-                                                                {{-- Capacity info --}}
-                                                                <div class="flex items-center gap-1.5 text-[10px] font-medium mt-1.5">
-                                                                    <span class="inline-block size-1.5 rounded-full bg-current"></span>
-                                                                    <span>{{ $expected }}/{{ $kapasitas }} orang</span>
-                                                                    <span class="opacity-60">•</span>
-                                                                    <span 
-                                                                        class="px-1.5 py-0.5 rounded font-semibold {{ $isOverCapacity ? 'bg-red-500/90 text-white' : 'bg-white/90 dark:bg-zinc-900/90 text-zinc-900 dark:text-white' }}"
-                                                                    >
-                                                                        {{ $utilization }}%
-                                                                    </span>
+                                                    @if ($cellAllocs->isNotEmpty())
+                                                        <div class="flex flex-col gap-1.5">
+                                                            @if ($cellOverCapacity)
+                                                                <div class="flex items-center gap-1 text-[10px] font-bold text-red-600 dark:text-red-400 bg-red-100 dark:bg-red-900/30 px-2 py-1 rounded-md border border-red-200 dark:border-red-800/50">
+                                                                    <flux:icon icon="exclamation-triangle" class="size-3 shrink-0" />
+                                                                    <span>Over Capacity ({{ $totalExpected }}/{{ $roomKapasitas }})</span>
                                                                 </div>
-                                                            </div>
+                                                            @endif
+
+                                                            @foreach ($cellAllocs as $row)
+                                                                @php
+                                                                    $tim = $timMap->get($row['tim_id']);
+                                                                    $expected = (int) ($row['expected_attendance'] ?? 0);
+                                                                    $utilization = $roomKapasitas > 0 ? round(($expected / $roomKapasitas) * 100) : 0;
+                                                                    $colorClass = $colors[($row['tim_id'] - 1) % count($colors)];
+                                                                @endphp
+                                                                <div class="p-2.5 rounded-xl border shadow-xs hover:shadow-md transition-all {{ $colorClass }}">
+                                                                    <div class="min-w-0">
+                                                                        <div class="font-semibold text-xs truncate leading-tight">{{ $tim?->nama_tim ?? '—' }}</div>
+                                                                        <div class="flex items-center gap-1.5 text-[10px] font-medium mt-1.5">
+                                                                            <span class="inline-block size-1.5 rounded-full bg-current"></span>
+                                                                            <span>{{ $expected }} orang</span>
+                                                                            @if ($roomKapasitas > 0)
+                                                                                <span class="opacity-60">•</span>
+                                                                                <span class="px-1.5 py-0.5 rounded font-semibold {{ $cellOverCapacity ? 'bg-red-500/90 text-white' : 'bg-white/90 dark:bg-zinc-900/90 text-zinc-900 dark:text-white' }}">
+                                                                                    {{ $utilization }}%
+                                                                                </span>
+                                                                            @endif
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+                                                            @endforeach
                                                         </div>
                                                     @else
                                                         <div class="min-h-[72px] flex items-center justify-center text-zinc-300 dark:text-zinc-600 text-xs">

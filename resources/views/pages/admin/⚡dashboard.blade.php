@@ -1,11 +1,13 @@
 <?php
 
+use App\Helpers\DevModeHelper;
 use App\Models\AlokasiRuangan;
 use App\Models\JadwalAdzanKitab;
 use App\Models\JadwalBriefing;
 use App\Models\JadwalWfo;
 use App\Models\PeriodeWfo;
 use App\Models\Tim;
+use App\Services\LraScheduler;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Lazy;
@@ -30,10 +32,16 @@ new #[Title('')] #[Layout('layouts.admin')] #[Lazy] class extends Component {
     public function mount(): void
     {
         $currentMonth = now()->format('Y-m');
+        $monthStart = now()->startOfMonth()->toDateString();
+        $monthEnd = now()->endOfMonth()->toDateString();
 
         // Cek apakah ada jadwal di bulan sekarang (Adzan atau Briefing)
-        $adaJadwalBulanIni = JadwalAdzanKitab::whereRaw("DATE_FORMAT(tanggal, '%Y-%m') = ?", [$currentMonth])->exists()
-            || JadwalBriefing::whereRaw("DATE_FORMAT(tanggal, '%Y-%m') = ?", [$currentMonth])->exists();
+        $adaJadwalBulanIni = JadwalAdzanKitab::whereDate('tanggal', '>=', $monthStart)
+            ->whereDate('tanggal', '<=', $monthEnd)
+            ->exists()
+            || JadwalBriefing::whereDate('tanggal', '>=', $monthStart)
+                ->whereDate('tanggal', '<=', $monthEnd)
+                ->exists();
 
         if ($adaJadwalBulanIni) {
             $this->tabelBulan = $currentMonth;
@@ -165,7 +173,10 @@ new #[Title('')] #[Layout('layouts.admin')] #[Lazy] class extends Component {
     #[Computed]
     public function ruanganTeralokasHariIni(): int
     {
-        return AlokasiRuangan::where('tanggal', now()->toDateString())->count();
+        return AlokasiRuangan::forDate(DevModeHelper::now())
+            ->whereHas('tim', fn ($q) => $q->where('status', 'active')->whereNull('deleted_at'))
+            ->distinct('ruangan_id')
+            ->count('ruangan_id');
     }
 
     /** Total tim terdaftar di sistem */
@@ -200,18 +211,21 @@ new #[Title('')] #[Layout('layouts.admin')] #[Lazy] class extends Component {
             return 0;
         }
 
-        $namaHari = match (now()->dayOfWeekIso) {
-            1 => 'senin', 2 => 'selasa', 3 => 'rabu',
-            4 => 'kamis', 5 => 'jumat', 6 => 'sabtu',
-            default => null,
-        };
+        $now = DevModeHelper::now();
+        $scheduler = app(LraScheduler::class);
 
+        if (! $scheduler->isDateInPeriode($this->periodeAktif, $now)) {
+            return 0;
+        }
+
+        $namaHari = LraScheduler::ISO_TO_HARI[$now->dayOfWeekIso] ?? null;
         if (! $namaHari) {
             return 0;
         }
 
         return JadwalWfo::where('periode_wfo_id', $this->periodeAktif->id)
             ->where('hari', $namaHari)
+            ->whereHas('tim', fn ($q) => $q->where('status', 'active')->whereNull('deleted_at'))
             ->count();
     }
 
@@ -1200,7 +1214,7 @@ new #[Title('')] #[Layout('layouts.admin')] #[Lazy] class extends Component {
                     <div x-show="!useCustomDates" x-data="{
                         open: false,
                         selectedId: '{{ $this->periodeAktif?->id ?? ($this->daftarPeriode->first()?->id ?? '') }}',
-                        selectedLabel: '{{ $this->periodeAktif ? ($this->periodeAktif->nama . ' (' . $this->periodeAktif->tanggal_mulai?->format('d M Y') . ' - ' . $this->periodeAktif->tanggal_selesai?->format('d M Y') . ')' . ($this->periodeAktif->status === 'aktif' ? ' • [Aktif]' : '')) : ($this->daftarPeriode->first() ? ($this->daftarPeriode->first()->nama . ' (' . $this->daftarPeriode->first()->tanggal_mulai?->format('d M Y') . ' - ' . $this->daftarPeriode->first()->tanggal_selesai?->format('d M Y') . ')') : 'Pilih Periode') }}'
+                        selectedLabel: '{{ addslashes($this->periodeAktif ? (($this->periodeAktif->keterangan ?: 'Periode #' . $this->periodeAktif->id) . ' (' . $this->periodeAktif->tanggal_mulai?->format('d M Y') . ' - ' . $this->periodeAktif->tanggal_selesai?->format('d M Y') . ')' . ($this->periodeAktif->status === 'aktif' ? ' • [Aktif]' : '')) : ($this->daftarPeriode->first() ? (($this->daftarPeriode->first()->keterangan ?: 'Periode #' . $this->daftarPeriode->first()->id) . ' (' . $this->daftarPeriode->first()->tanggal_mulai?->format('d M Y') . ' - ' . $this->daftarPeriode->first()->tanggal_selesai?->format('d M Y') . ')') : 'Pilih Periode')) }}'
                     }" @click.outside="open = false" class="relative">
                         <input type="hidden" name="periode_wfo_id" :value="selectedId">
                         
@@ -1216,7 +1230,7 @@ new #[Title('')] #[Layout('layouts.admin')] #[Lazy] class extends Component {
                         <div x-show="open" x-transition class="absolute z-50 mt-1 w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 shadow-xl py-1 max-h-60 overflow-y-auto">
                             @foreach ($this->daftarPeriode as $p)
                                 @php
-                                    $pLabel = $p->nama . ' (' . $p->tanggal_mulai?->format('d M Y') . ' - ' . $p->tanggal_selesai?->format('d M Y') . ')' . ($p->status === 'aktif' ? ' • [Aktif]' : '');
+                                    $pLabel = ($p->keterangan ?: 'Periode #' . $p->id) . ' (' . $p->tanggal_mulai?->format('d M Y') . ' - ' . $p->tanggal_selesai?->format('d M Y') . ')' . ($p->status === 'aktif' ? ' • [Aktif]' : '');
                                 @endphp
                                 <button type="button" 
                                     @click="selectedId = '{{ $p->id }}'; selectedLabel = '{{ addslashes($pLabel) }}'; open = false"
@@ -1319,7 +1333,7 @@ new #[Title('')] #[Layout('layouts.admin')] #[Lazy] class extends Component {
                         <input type="checkbox" name="include_wfo" value="1" x-model="wfo" class="mt-0.5 rounded border-zinc-300 dark:border-zinc-600 text-blue-600 shadow-sm focus:ring-blue-500">
                         <div class="text-sm">
                             <div class="font-medium text-zinc-900 dark:text-zinc-100">Jadwal WFO Mingguan (Lampiran 1)</div>
-                            <div class="text-xs text-zinc-500 dark:text-zinc-400">Matriks pembagian hari WFO tim Senin s.d. Sabtu</div>
+                            <div class="text-xs text-zinc-500 dark:text-zinc-400">Matriks pembagian hari WFO tim Senin s.d. Jumat</div>
                         </div>
                     </label>
 

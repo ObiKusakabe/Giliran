@@ -1,5 +1,6 @@
 <?php
 
+use App\Helpers\DevModeHelper;
 use App\Models\AlokasiRuangan;
 use App\Models\JadwalWfo;
 use App\Models\PeriodeWfo;
@@ -19,7 +20,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     public string $tanggalMulaiMinggu = '';
     public ?int $periodeId = null;
     public array $alokasiRowsCache = [];
-    
+
     // Modal confirmations
     public bool $showBestFitConfirmModal = false;
     public bool $showFairConfirmModal = false;
@@ -31,15 +32,15 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         $this->periodeId = $aktif?->id;
 
         if ($aktif && $aktif->tanggal_mulai) {
-            $this->tanggalMulaiMinggu = Carbon::parse($aktif->tanggal_mulai)->startOfWeek(Carbon::MONDAY)->toDateString();
+            $this->tanggalMulaiMinggu = Carbon::parse($aktif->tanggal_mulai)->toDateString();
         } else {
-            $this->tanggalMulaiMinggu = Carbon::now()->startOfWeek(Carbon::MONDAY)->toDateString();
+            $this->tanggalMulaiMinggu = DevModeHelper::now()->startOfWeek(Carbon::MONDAY)->toDateString();
         }
-        
+
         // Cleanup orphaned allocations (tim yang sudah dihapus & tim tidak WFO)
         $this->cleanupOrphanedAllocations();
         $this->syncWithJadwalWfo();
-        
+
         $this->refreshAlokasiCache();
     }
 
@@ -49,41 +50,63 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     private function cleanupOrphanedAllocations(): void
     {
         $deleted = AlokasiRuangan::whereDoesntHave('tim')->delete();
-        
+
         if ($deleted > 0) {
             \Log::info("Cleaned up {$deleted} orphaned room allocations");
         }
     }
 
+    private function queryAlokasiForCurrentGrid(): array
+    {
+        $dates = collect($this->daftarHariMingguIni)
+            ->pluck('tanggal')
+            ->filter(fn (string $d): bool => $d !== '')
+            ->values()
+            ->all();
+
+        if (empty($dates)) {
+            return [];
+        }
+
+        return AlokasiRuangan::with([
+            'tim' => fn ($q) => $q->withCount(['personil as aktif_personil_count' => fn ($p) => $p->where('status', 'aktif')]),
+            'ruangan',
+        ])
+            ->where(function ($query) use ($dates): void {
+                foreach ($dates as $d) {
+                    $query->orWhereDate('tanggal', $d);
+                }
+            })
+            ->get()
+            ->filter(fn ($a): bool => $a->tim !== null && $a->ruangan !== null)
+            ->map(function ($a): array {
+                $aktifCount = (int) ($a->tim->aktif_personil_count ?? 0);
+                $kapasitas = (int) ($a->ruangan->kapasitas ?? 0);
+
+                return [
+                    'id' => $a->id,
+                    'tim_id' => $a->tim_id,
+                    'nama_tim' => $a->tim->nama_tim,
+                    'personil_count' => $aktifCount,
+                    'ruangan_id' => $a->ruangan_id,
+                    'tanggal' => $a->tanggal->toDateString(),
+                    'expected_attendance' => $a->expected_attendance > 0 ? (int) $a->expected_attendance : $aktifCount,
+                    'kapasitas' => $kapasitas,
+                    'utilization' => $kapasitas > 0 ? round(($aktifCount / $kapasitas) * 100, 1) : 0,
+                    'is_over_capacity' => $aktifCount > $kapasitas,
+                    'is_underutilized' => $kapasitas > 0 && (($aktifCount / $kapasitas) * 100) < 50,
+                    'color_classes' => $this->getTimColorClasses($a->tim_id),
+                ];
+            })
+            ->values()
+            ->toArray();
+    }
+
     public function refreshAlokasiCache(): void
     {
-        unset($this->alokasiRows);
-        
-        $start = Carbon::parse($this->tanggalMulaiMinggu);
-        $end = $start->copy()->addDays(4);
-
-        $this->alokasiRowsCache = AlokasiRuangan::with(['tim.personil', 'ruangan'])
-            ->whereBetween('tanggal', [$start->toDateString(), $end->toDateString()])
-            ->get()
-            ->filter(fn ($a) => $a->tim !== null) // Filter out deleted teams
-            ->map(fn ($a) => [
-                'id' => $a->id,
-                'tim_id' => $a->tim_id,
-                'nama_tim' => $a->tim->nama_tim,
-                'personil_count' => $a->tim->personil?->count() ?? 0,
-                'ruangan_id' => $a->ruangan_id,
-                'tanggal' => $a->tanggal->toDateString(),
-                'expected_attendance' => $a->expected_attendance ?? 0,
-                'kapasitas' => $a->ruangan?->kapasitas ?? 0,
-                'utilization' => $a->expected_attendance > 0 ? $a->utilizationPercentage() : 0,
-                'is_over_capacity' => $a->isOverCapacity(),
-                'is_underutilized' => $a->isUnderutilized(),
-                'color_classes' => $this->getTimColorClasses($a->tim_id),
-            ])
-            ->values() // Re-index array after filter
-            ->toArray();
-            
-        $this->dispatch('alokasiRowsUpdated', $this->alokasiRowsCache);
+        unset($this->alokasiRows, $this->timWfoPerTanggal);
+        $this->alokasiRowsCache = $this->queryAlokasiForCurrentGrid();
+        $this->dispatch('alokasiRowsUpdated', rows: $this->alokasiRowsCache, timWfoMap: $this->timWfoPerTanggal);
     }
 
     /**
@@ -133,18 +156,41 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     #[Computed]
     public function daftarHariMingguIni(): array
     {
-        $start = Carbon::parse($this->tanggalMulaiMinggu);
+        $scheduler = app(LraScheduler::class);
+        $now = DevModeHelper::now();
         $hariList = [];
-        $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat'];
 
-        for ($i = 0; $i < 5; $i++) {
-            $tgl = $start->copy()->addDays($i);
+        if ($this->periodeAktif && $this->periodeAktif->tanggal_mulai && $this->periodeAktif->tanggal_selesai) {
+            $repDates = $scheduler->getRepresentativeWeekDates($this->periodeAktif);
+            $isNowInPeriode = $scheduler->isDateInPeriode($this->periodeAktif, $now);
+
+            foreach (LraScheduler::HARI_KERJA as $idx => $kode) {
+                $repDate = $repDates[$kode] ?? null;
+                $iso = $idx + 1;
+
+                $hariList[] = [
+                    'kode' => $kode,
+                    'nama' => ucfirst($kode),
+                    'tanggal' => $repDate ?? '',
+                    'in_periode' => $repDate !== null,
+                    'label_tanggal' => $repDate ? Carbon::parse($repDate)->translatedFormat('d M') : 'Di luar periode',
+                    'is_today' => $isNowInPeriode && $now->dayOfWeekIso === $iso,
+                ];
+            }
+
+            return $hariList;
+        }
+
+        $start = Carbon::parse($this->tanggalMulaiMinggu)->startOfWeek(Carbon::MONDAY);
+        foreach (LraScheduler::HARI_KERJA as $idx => $kode) {
+            $tgl = $start->copy()->addDays($idx);
             $hariList[] = [
-                'kode' => $namaHariIndo[$i],
-                'nama' => ucfirst($namaHariIndo[$i]),
+                'kode' => $kode,
+                'nama' => ucfirst($kode),
                 'tanggal' => $tgl->toDateString(),
+                'in_periode' => true,
                 'label_tanggal' => $tgl->translatedFormat('d M'),
-                'is_today' => $tgl->isToday(),
+                'is_today' => $tgl->isSameDay($now),
             ];
         }
 
@@ -162,43 +208,18 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     {
         return Tim::where('status', 'active')
             ->whereNull('deleted_at')
-            ->withCount('personil')
+            ->withCount(['personil as aktif_personil_count' => fn ($p) => $p->where('status', 'aktif')])
             ->orderBy('nama_tim')
             ->get();
     }
 
     /**
-     * Data alokasi untuk minggu yang dipilih:
-     * [{ id, tim_id, nama_tim, personil_count, ruangan_id, tanggal, hari, expected_attendance, kapasitas, utilization }, ...]
-     * 
-     * FASE 4.4: Added capacity utilization info
+     * Data alokasi untuk minggu yang dipilih.
      */
     #[Computed]
     public function alokasiRows(): array
     {
-        $start = Carbon::parse($this->tanggalMulaiMinggu);
-        $end = $start->copy()->addDays(4);
-
-        return AlokasiRuangan::with(['tim.personil', 'ruangan'])
-            ->whereBetween('tanggal', [$start->toDateString(), $end->toDateString()])
-            ->get()
-            ->filter(fn ($a) => $a->tim !== null) // Filter out deleted teams
-            ->map(fn ($a) => [
-                'id' => $a->id,
-                'tim_id' => $a->tim_id,
-                'nama_tim' => $a->tim->nama_tim,
-                'personil_count' => $a->tim->personil?->count() ?? 0,
-                'ruangan_id' => $a->ruangan_id,
-                'tanggal' => $a->tanggal->toDateString(),
-                // FASE 4.4: Capacity info
-                'expected_attendance' => $a->expected_attendance ?? 0,
-                'kapasitas' => $a->ruangan?->kapasitas ?? 0,
-                'utilization' => $a->expected_attendance > 0 ? $a->utilizationPercentage() : 0,
-                'is_over_capacity' => $a->isOverCapacity(),
-                'is_underutilized' => $a->isUnderutilized(),
-            ])
-            ->values() // Re-index after filter
-            ->toArray();
+        return $this->queryAlokasiForCurrentGrid();
     }
 
     /**
@@ -218,6 +239,9 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
 
         $map = [];
         foreach ($this->daftarHariMingguIni as $h) {
+            if ($h['tanggal'] === '') {
+                continue;
+            }
             $timHariIni = $wfo->where('hari', $h['kode'])->pluck('tim')->filter();
             $map[$h['tanggal']] = $timHariIni->map(fn ($t) => [
                 'id' => $t->id,
@@ -231,16 +255,22 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     public function prevWeek(): void
     {
         $this->tanggalMulaiMinggu = Carbon::parse($this->tanggalMulaiMinggu)->subWeek()->toDateString();
+        unset($this->daftarHariMingguIni, $this->timWfoPerTanggal);
+        $this->refreshAlokasiCache();
     }
 
     public function nextWeek(): void
     {
         $this->tanggalMulaiMinggu = Carbon::parse($this->tanggalMulaiMinggu)->addWeek()->toDateString();
+        unset($this->daftarHariMingguIni, $this->timWfoPerTanggal);
+        $this->refreshAlokasiCache();
     }
 
     public function todayWeek(): void
     {
-        $this->tanggalMulaiMinggu = Carbon::now()->startOfWeek(Carbon::MONDAY)->toDateString();
+        $this->tanggalMulaiMinggu = DevModeHelper::now()->startOfWeek(Carbon::MONDAY)->toDateString();
+        unset($this->daftarHariMingguIni, $this->timWfoPerTanggal);
+        $this->refreshAlokasiCache();
     }
 
     public function pindahRuangan(int $alokasiId, int $targetRuanganId, string $targetTanggal, ?int $targetAlokasiId = null): void
@@ -250,6 +280,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             Flux::toast(variant: 'danger', text: 'Data alokasi tidak ditemukan.');
             $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal);
             $this->refreshAlokasiCache();
+
             return;
         }
 
@@ -257,16 +288,32 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         $oldTanggal = $alokasi->tanggal->toDateString();
         $targetTanggal = Carbon::parse($targetTanggal)->toDateString();
 
-        // 1. Jika ruangan dan tanggal sama persis, tidak ada perubahan
+        // Jika ruangan dan tanggal sama persis, tidak ada perubahan
         if ($oldRuanganId === $targetRuanganId && $oldTanggal === $targetTanggal) {
             return;
         }
 
-        $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat'];
+        // Rule 1: Same-Day Only
+        if ($oldTanggal !== $targetTanggal) {
+            Flux::toast(variant: 'warning', text: 'Perpindahan hari WFO hanya dapat dilakukan melalui menu Jadwal WFO.');
+            $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
+            $this->refreshAlokasiCache();
 
-        // 2. Validasi Jadwal WFO untuk hari target
+            return;
+        }
+
+        // Rule 2: Ruangan Target Tersedia
+        if (! Ruangan::where('id', $targetRuanganId)->where('status', 'tersedia')->exists()) {
+            Flux::toast(variant: 'danger', text: 'Ruangan target tidak tersedia.');
+            $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
+            $this->refreshAlokasiCache();
+
+            return;
+        }
+
+        // Rule 3: Validasi WFO Hari Target
         $targetDayOfWeek = Carbon::parse($targetTanggal)->dayOfWeekIso;
-        $targetHariKode = $namaHariIndo[$targetDayOfWeek - 1] ?? null;
+        $targetHariKode = LraScheduler::ISO_TO_HARI[$targetDayOfWeek] ?? null;
 
         if ($this->periodeAktif && $targetHariKode) {
             $isWfo = JadwalWfo::where('periode_wfo_id', $this->periodeAktif->id)
@@ -275,155 +322,94 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                 ->exists();
 
             if (! $isWfo) {
-                Flux::toast(variant: 'danger', text: "Tim " . $this->badgeTim($alokasi->tim) . " tidak memiliki jadwal WFO pada hari ".ucfirst($targetHariKode).'.');
+                Flux::toast(variant: 'danger', text: 'Tim '.$this->badgeTim($alokasi->tim).' tidak memiliki jadwal WFO pada hari '.ucfirst($targetHariKode).'.');
                 $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
                 $this->refreshAlokasiCache();
+
                 return;
             }
         }
 
-        // 3. Cari tim yang akan diswap (jika ada targetAlokasiId)
+        // Rule 4: Swap vs Move/Join + Max 2 Tim
         $bentrok = null;
-        if ($targetAlokasiId) {
+        if ($targetAlokasiId !== null) {
             $bentrok = AlokasiRuangan::with('tim')->find($targetAlokasiId);
-        }
 
-        // Jika ruangan target sudah berisi tim yang sama
-        if ($bentrok && $bentrok->tim_id === $alokasi->tim_id) {
-            Flux::toast(variant: 'warning', text: "Tim " . $this->badgeTim($alokasi->tim) . " sudah berada di ruangan tersebut.");
-            $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
-            return;
-        }
-
-        // 4. Jika pindah hari (bukan hanya pindah ruangan di hari yang sama):
-        if ($oldTanggal !== $targetTanggal) {
-            // Cek apakah tim asal sudah punya alokasi ruangan lain di tanggal target
-            $timSudahAdaDiTargetTanggal = AlokasiRuangan::where('tim_id', $alokasi->tim_id)
-                ->whereIn('tanggal', $this->expandDateQueryFormats([$targetTanggal]))
-                ->where('id', '!=', $alokasiId)
-                ->exists();
-
-            if ($timSudahAdaDiTargetTanggal) {
-                Flux::toast(variant: 'warning', text: "Tim " . $this->badgeTim($alokasi->tim) . " sudah dialokasikan di ruangan lain pada tanggal {$targetTanggal}.");
+            if (! $bentrok || $bentrok->ruangan_id !== $targetRuanganId || $bentrok->tanggal->toDateString() !== $targetTanggal) {
+                Flux::toast(variant: 'danger', text: 'Data alokasi target untuk ditukar tidak valid.');
                 $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
                 $this->refreshAlokasiCache();
+
                 return;
             }
 
-            // Jika ada tim bentrok di tanggal target dan kita swap:
-            if ($bentrok) {
-                $oldDayOfWeek = Carbon::parse($oldTanggal)->dayOfWeekIso;
-                $oldHariKode = $namaHariIndo[$oldDayOfWeek - 1] ?? null;
+            if ($bentrok->tim_id === $alokasi->tim_id) {
+                Flux::toast(variant: 'warning', text: 'Tim '.$this->badgeTim($alokasi->tim).' sudah berada di ruangan tersebut.');
+                $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
+                $this->refreshAlokasiCache();
 
-                if ($this->periodeAktif && $oldHariKode) {
-                    $bentrokIsWfo = JadwalWfo::where('periode_wfo_id', $this->periodeAktif->id)
-                        ->where('tim_id', $bentrok->tim_id)
-                        ->where('hari', $oldHariKode)
-                        ->exists();
-
-                    if (! $bentrokIsWfo) {
-                        Flux::toast(variant: 'danger', text: "Tim " . $this->badgeTim($bentrok->tim) . " tidak memiliki jadwal WFO pada hari ".ucfirst($oldHariKode).' untuk ditukar.');
-                        $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
-                        $this->refreshAlokasiCache();
-                        return;
-                    }
-                }
-
-                $bentrokSudahAdaDiOldTanggal = AlokasiRuangan::where('tim_id', $bentrok->tim_id)
-                    ->whereIn('tanggal', $this->expandDateQueryFormats([$oldTanggal]))
-                    ->where('id', '!=', $bentrok->id)
-                    ->exists();
-
-                if ($bentrokSudahAdaDiOldTanggal) {
-                    Flux::toast(variant: 'warning', text: "Tim " . $this->badgeTim($bentrok->tim) . " sudah dialokasikan di ruangan lain pada tanggal asal ({$oldTanggal}).");
-                    $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
-                    $this->refreshAlokasiCache();
-                    return;
-                }
+                return;
             }
+        } else {
+            $existingInTarget = AlokasiRuangan::forDate($targetTanggal)
+                ->where('ruangan_id', $targetRuanganId)
+                ->where('tim_id', '!=', $alokasi->tim_id)
+                ->count();
+
+            if ($existingInTarget >= LraScheduler::MAX_TIM_PER_RUANGAN) {
+                Flux::toast(
+                    variant: 'warning',
+                    text: 'Ruangan sudah terisi maksimal '.LraScheduler::MAX_TIM_PER_RUANGAN.' tim. Drop langsung di atas kartu tim jika ingin menukar ruangan.'
+                );
+                $this->dispatch('alokasiActionFeedback', success: false, targetRuanganId: $targetRuanganId, targetTanggal: $targetTanggal, oldRuanganId: $oldRuanganId, oldTanggal: $oldTanggal);
+                $this->refreshAlokasiCache();
+
+                return;
+            }
+        }
+
+        $timA = $alokasi->tim;
+        $timB = $bentrok?->tim;
+        $scheduler = app(LraScheduler::class);
+        $timIdA = $alokasi->tim_id;
+        $attendanceA = $scheduler->hitungExpectedAttendance($timIdA);
+        $timIdB = $bentrok?->tim_id;
+        $attendanceB = $timIdB ? $scheduler->hitungExpectedAttendance($timIdB) : 0;
+
+        $allDates = [];
+        if ($this->periodeAktif && $scheduler->isDateInPeriode($this->periodeAktif, $targetTanggal)) {
+            $allDates = $scheduler->getDatesForDayOfWeek($this->periodeAktif, $targetDayOfWeek);
+        }
+        if (empty($allDates)) {
+            $allDates = [$targetTanggal];
         }
 
         try {
-            DB::transaction(function () use ($alokasi, $bentrok, $targetRuanganId, $targetTanggal, $oldRuanganId, $oldTanggal) {
-                $timIdA = $alokasi->tim_id;
-                $attendanceA = $alokasi->expected_attendance;
+            DB::transaction(function () use ($bentrok, $timIdA, $timIdB, $attendanceA, $attendanceB, $targetRuanganId, $oldRuanganId, $allDates): void {
+                $timIdsToDelete = $bentrok ? [$timIdA, $timIdB] : [$timIdA];
 
-                // Jika ada periode aktif dan perpindahan terjadi pada hari yang sama (misal Senin Ruang A ⇄ Senin Ruang B sepanjang periode):
-                if ($this->periodeAktif && $this->periodeAktif->tanggal_mulai && $this->periodeAktif->tanggal_selesai && $oldTanggal === $targetTanggal) {
-                    $dayOfWeek = Carbon::parse($targetTanggal)->dayOfWeekIso;
-                    $allDates = $this->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
-                    $expandedDates = $this->expandDateQueryFormats($allDates);
-
-                    if ($bentrok) {
-                        $timIdB = $bentrok->tim_id;
-                        $attendanceB = $bentrok->expected_attendance;
-
-                        // SWAP DUA TIM SEPANJANG PERIODE:
-                        // Hapus alokasi kedua tim di tanggal-tanggal periode ini untuk mengosongkan kedua ruangan
-                        AlokasiRuangan::whereIn('tim_id', [$timIdA, $timIdB])
-                            ->whereIn('tanggal', $expandedDates)
-                            ->delete();
-
-                        // Masukkan kembali dengan ruangan yang sudah bertukar
+                AlokasiRuangan::whereIn('tim_id', $timIdsToDelete)
+                    ->where(function ($q) use ($allDates): void {
                         foreach ($allDates as $d) {
-                            AlokasiRuangan::create([
-                                'tim_id' => $timIdA,
-                                'ruangan_id' => $targetRuanganId,
-                                'tanggal' => $d,
-                                'expected_attendance' => $attendanceA,
-                            ]);
-                            AlokasiRuangan::create([
-                                'tim_id' => $timIdB,
-                                'ruangan_id' => $oldRuanganId,
-                                'tanggal' => $d,
-                                'expected_attendance' => $attendanceB,
-                            ]);
+                            $q->orWhereDate('tanggal', $d);
                         }
-                    } else {
-                        // PINDAH KE RUANGAN (JADI TAMBAHAN TIM) SEPANJANG PERIODE
-                        AlokasiRuangan::where('tim_id', $timIdA)
-                            ->whereIn('tanggal', $expandedDates)
-                            ->delete();
+                    })
+                    ->delete();
 
-                        foreach ($allDates as $d) {
-                            AlokasiRuangan::create([
-                                'tim_id' => $timIdA,
-                                'ruangan_id' => $targetRuanganId,
-                                'tanggal' => $d,
-                                'expected_attendance' => $attendanceA,
-                            ]);
-                        }
-                    }
-                } else {
-                    // Single date swap/move atau beda tanggal
-                    if ($bentrok) {
-                        $timIdB = $bentrok->tim_id;
-                        $attendanceB = $bentrok->expected_attendance;
+                foreach ($allDates as $d) {
+                    AlokasiRuangan::create([
+                        'tim_id' => $timIdA,
+                        'ruangan_id' => $targetRuanganId,
+                        'tanggal' => $d,
+                        'expected_attendance' => $attendanceA,
+                    ]);
 
-                        $alokasi->delete();
-                        $bentrok->delete();
-
-                        AlokasiRuangan::create([
-                            'tim_id' => $timIdA,
-                            'ruangan_id' => $targetRuanganId,
-                            'tanggal' => $targetTanggal,
-                            'expected_attendance' => $attendanceA,
-                        ]);
-
+                    if ($bentrok && $timIdB) {
                         AlokasiRuangan::create([
                             'tim_id' => $timIdB,
                             'ruangan_id' => $oldRuanganId,
-                            'tanggal' => $oldTanggal,
+                            'tanggal' => $d,
                             'expected_attendance' => $attendanceB,
-                        ]);
-                    } else {
-                        $alokasi->delete();
-
-                        AlokasiRuangan::create([
-                            'tim_id' => $timIdA,
-                            'ruangan_id' => $targetRuanganId,
-                            'tanggal' => $targetTanggal,
-                            'expected_attendance' => $attendanceA,
                         ]);
                     }
                 }
@@ -434,12 +420,12 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                 $oldRuangan = Ruangan::find($oldRuanganId);
                 Flux::toast(
                     variant: 'success',
-                    text: "Berhasil menukar: Tim " . $this->badgeTim($alokasi->tim) . " ({$targetRuangan?->nama_ruangan}) ⇄ Tim " . $this->badgeTim($bentrok->tim) . " ({$oldRuangan?->nama_ruangan})."
+                    text: 'Berhasil menukar: Tim '.$this->badgeTim($timA)." ({$targetRuangan?->nama_ruangan}) ⇄ Tim ".$this->badgeTim($timB)." ({$oldRuangan?->nama_ruangan})."
                 );
             } else {
                 Flux::toast(
                     variant: 'success',
-                    text: "Tim " . $this->badgeTim($alokasi->tim) . " berhasil dialokasikan ke {$targetRuangan?->nama_ruangan}."
+                    text: 'Tim '.$this->badgeTim($timA)." berhasil dialokasikan ke {$targetRuangan?->nama_ruangan}."
                 );
             }
 
@@ -455,17 +441,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
 
     public function getDatesForDayOfWeek(PeriodeWfo $periode, int $dayOfWeekIso): array
     {
-        $dates = [];
-        $cur = Carbon::parse($periode->tanggal_mulai)->copy();
-        $end = Carbon::parse($periode->tanggal_selesai)->copy();
-        while ($cur->lte($end)) {
-            if ($cur->dayOfWeekIso === $dayOfWeekIso) {
-                $dates[] = $cur->toDateString();
-            }
-            $cur = $cur->copy()->addDay();
-        }
-
-        return $dates;
+        return app(LraScheduler::class)->getDatesForDayOfWeek($periode, $dayOfWeekIso);
     }
 
     public function expandDateQueryFormats(array $dates): array
@@ -482,7 +458,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
 
     /**
      * Sinkronkan alokasi ruangan dengan Jadwal WFO:
-     * Hapus alokasi tim di tanggal yang bukan hari WFO-nya dalam periode aktif.
+     * Hapus alokasi tim di tanggal yang bukan hari WFO-nya atau ruangan tidak tersedia dalam periode aktif.
      */
     public function syncWithJadwalWfo(): int
     {
@@ -490,38 +466,38 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             return 0;
         }
 
-        // Ambil semua jadwal WFO untuk periode aktif: [tim_id => [hari1, hari2, ...]]
         $wfoMap = JadwalWfo::where('periode_wfo_id', $this->periodeAktif->id)
             ->get()
             ->groupBy('tim_id')
             ->map(fn ($rows) => $rows->pluck('hari')->toArray())
             ->toArray();
 
-        $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat'];
+        $availableRuanganIds = Ruangan::where('status', 'tersedia')->pluck('id')->all();
 
-        // Ambil semua alokasi dalam rentang periode
-        $start = Carbon::parse($this->periodeAktif->tanggal_mulai)->startOfDay();
-        $end = Carbon::parse($this->periodeAktif->tanggal_selesai)->endOfDay();
-
-        $alokasiList = AlokasiRuangan::whereBetween('tanggal', [
-            $start->toDateTimeString(),
-            $end->toDateTimeString(),
-        ])->get();
+        $alokasiList = AlokasiRuangan::betweenDates(
+            $this->periodeAktif->tanggal_mulai,
+            $this->periodeAktif->tanggal_selesai
+        )->get();
 
         $invalidIds = [];
         foreach ($alokasiList as $alokasi) {
-            $dayOfWeek = $alokasi->tanggal->dayOfWeekIso; // 1..7
-            if ($dayOfWeek > 6) {
-                // Hari Minggu tidak ada WFO
+            $dayOfWeek = $alokasi->tanggal->dayOfWeekIso;
+            if ($dayOfWeek > 5) {
                 $invalidIds[] = $alokasi->id;
+
                 continue;
             }
 
-            $hariKode = $namaHariIndo[$dayOfWeek - 1] ?? null;
+            if (! in_array($alokasi->ruangan_id, $availableRuanganIds, true)) {
+                $invalidIds[] = $alokasi->id;
+
+                continue;
+            }
+
+            $hariKode = LraScheduler::ISO_TO_HARI[$dayOfWeek] ?? null;
             $timWfoDays = $wfoMap[$alokasi->tim_id] ?? [];
 
-            // Jika tim tidak terjadwal WFO pada hari ini
-            if (! in_array($hariKode, $timWfoDays)) {
+            if (! in_array($hariKode, $timWfoDays, true)) {
                 $invalidIds[] = $alokasi->id;
             }
         }
@@ -547,7 +523,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     }
 
     /**
-     * Replikasi pola alokasi Minggu ke-1 ke seluruh minggu dalam periode aktif
+     * Replikasi pola alokasi Minggu ke-1 (berdasarkan tanggal representatif) ke seluruh minggu dalam periode aktif.
      */
     public function replicateWeek1ToPeriod(): void
     {
@@ -556,17 +532,20 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         }
 
         $scheduler = app(LraScheduler::class);
+        $repDates = array_values(array_filter($scheduler->getRepresentativeWeekDates($this->periodeAktif)));
+        if (empty($repDates)) {
+            return;
+        }
+
         $mulai = Carbon::parse($this->periodeAktif->tanggal_mulai);
         $selesai = Carbon::parse($this->periodeAktif->tanggal_selesai);
         $tanggalList = $scheduler->expandTanggal($mulai, $selesai);
 
-        $startWeek1 = Carbon::parse($this->tanggalMulaiMinggu);
-        $endWeek1 = $startWeek1->copy()->addDays(4);
-
-        $week1Allocs = AlokasiRuangan::whereBetween('tanggal', [
-            $startWeek1->toDateString(),
-            $endWeek1->toDateString(),
-        ])->get();
+        $week1Allocs = AlokasiRuangan::where(function ($q) use ($repDates): void {
+            foreach ($repDates as $d) {
+                $q->orWhereDate('tanggal', $d);
+            }
+        })->get();
 
         $patternPerDay = [];
         foreach ($week1Allocs as $alloc) {
@@ -574,16 +553,12 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             $patternPerDay[$dow][] = [
                 'tim_id' => $alloc->tim_id,
                 'ruangan_id' => $alloc->ruangan_id,
-                'expected_attendance' => $alloc->expected_attendance,
+                'expected_attendance' => (int) ($alloc->expected_attendance ?? 0),
             ];
         }
 
-        AlokasiRuangan::whereBetween('tanggal', [
-            $mulai->toDateString(),
-            $selesai->toDateString(),
-        ])->delete();
-
         $rowsToInsert = [];
+        $now = now();
         foreach ($tanggalList as $tgl) {
             $dow = $tgl->dayOfWeekIso;
             if (! isset($patternPerDay[$dow])) {
@@ -595,26 +570,42 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                     'tim_id' => $item['tim_id'],
                     'ruangan_id' => $item['ruangan_id'],
                     'tanggal' => $tgl->toDateString(),
-                    'expected_attendance' => $item['expected_attendance'],
-                    'created_at' => now(),
-                    'updated_at' => now(),
+                    'expected_attendance' => (int) ($item['expected_attendance'] ?? 0),
+                    'created_at' => $now,
+                    'updated_at' => $now,
                 ];
             }
         }
 
-        if (! empty($rowsToInsert)) {
-            AlokasiRuangan::insert($rowsToInsert);
-        }
+        DB::transaction(function () use ($mulai, $selesai, $rowsToInsert): void {
+            AlokasiRuangan::betweenDates($mulai, $selesai)->delete();
+
+            if (! empty($rowsToInsert)) {
+                AlokasiRuangan::insert($rowsToInsert);
+            }
+        });
     }
 
     public function tambahAlokasi(int $timId, int $ruanganId, string $tanggal): void
     {
+        if ($tanggal === '') {
+            Flux::toast(variant: 'danger', text: 'Tanggal alokasi tidak valid.');
+
+            return;
+        }
+
+        $tanggal = Carbon::parse($tanggal)->toDateString();
         $dayOfWeek = Carbon::parse($tanggal)->dayOfWeekIso;
-        $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat'];
-        $hariKode = $namaHariIndo[$dayOfWeek - 1] ?? null;
+        $hariKode = LraScheduler::ISO_TO_HARI[$dayOfWeek] ?? null;
+
+        if (! $hariKode) {
+            Flux::toast(variant: 'warning', text: 'Alokasi ruangan hanya berlaku untuk hari Senin s.d. Jumat.');
+
+            return;
+        }
 
         // Validasi: Apakah tim terjadwal WFO pada hari ini di periode aktif?
-        if ($this->periodeAktif && $hariKode) {
+        if ($this->periodeAktif) {
             $isWfo = JadwalWfo::where('periode_wfo_id', $this->periodeAktif->id)
                 ->where('tim_id', $timId)
                 ->where('hari', $hariKode)
@@ -622,39 +613,57 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
 
             if (! $isWfo) {
                 Flux::toast(variant: 'danger', text: 'Tim tidak memiliki jadwal WFO pada hari '.ucfirst($hariKode).'.');
+
                 return;
             }
         }
 
         // Cek bentrok tim di tanggal sama
-        $sudahAdaTim = AlokasiRuangan::where('tim_id', $timId)->whereIn('tanggal', $this->expandDateQueryFormats([$tanggal]))->first();
+        $sudahAdaTim = AlokasiRuangan::where('tim_id', $timId)->forDate($tanggal)->exists();
         if ($sudahAdaTim) {
             Flux::toast(variant: 'warning', text: 'Tim ini sudah memiliki ruangan pada tanggal tersebut.');
+
             return;
         }
 
-        // Cek bentrok ruangan di tanggal sama dihilangkan untuk mengizinkan multiple tim per ruangan (sesuai kapasitas)
+        // Cek batas maksimal 2 tim di ruangan target
+        $existingCountInRoom = AlokasiRuangan::forDate($tanggal)
+            ->where('ruangan_id', $ruanganId)
+            ->count();
 
-        $tim = Tim::withCount('personil')->find($timId);
-        $ruangan = Ruangan::find($ruanganId);
-        $expectedAttendance = $tim?->personil_count ?? 0;
+        if ($existingCountInRoom >= LraScheduler::MAX_TIM_PER_RUANGAN) {
+            Flux::toast(variant: 'warning', text: 'Ruangan sudah mencapai batas maksimal '.LraScheduler::MAX_TIM_PER_RUANGAN.' tim pada hari tersebut.');
+
+            return;
+        }
+
+        $scheduler = app(LraScheduler::class);
+        $tim = Tim::find($timId);
+        $ruangan = Ruangan::where('id', $ruanganId)->where('status', 'tersedia')->first();
+        if (! $ruangan) {
+            Flux::toast(variant: 'danger', text: 'Ruangan tidak tersedia.');
+
+            return;
+        }
+
+        $expectedAttendance = $scheduler->hitungExpectedAttendance($timId);
 
         // Jika ada periode aktif, sinkronkan ke seluruh minggu dalam periode untuk hari yang sama
         if ($this->periodeAktif && $this->periodeAktif->tanggal_mulai && $this->periodeAktif->tanggal_selesai) {
-            $allDates = $this->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
+            $allDates = $scheduler->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
 
-            foreach ($allDates as $tgl) {
-                // Kita bisa cek apakah melebihi kapasitas dan memberi warning, tapi tetap masukkan
-                // $occupied check dihilangkan agar bisa berbagi ruangan
-                AlokasiRuangan::updateOrCreate(
-                    ['tim_id' => $timId, 'tanggal' => $tgl],
-                    ['ruangan_id' => $ruanganId, 'expected_attendance' => $expectedAttendance]
-                );
-            }
+            DB::transaction(function () use ($allDates, $timId, $ruanganId, $expectedAttendance): void {
+                foreach ($allDates as $tgl) {
+                    AlokasiRuangan::updateOrCreate(
+                        ['tim_id' => $timId, 'tanggal' => $tgl],
+                        ['ruangan_id' => $ruanganId, 'expected_attendance' => $expectedAttendance]
+                    );
+                }
+            });
 
             Flux::toast(
                 variant: 'success',
-                text: "Alokasi berhasil: " . $this->badgeTim($tim) . " → {$ruangan?->nama_ruangan} (berlaku sepanjang periode)."
+                text: 'Alokasi berhasil: '.$this->badgeTim($tim)." → {$ruangan->nama_ruangan} (berlaku sepanjang periode)."
             );
         } else {
             AlokasiRuangan::create([
@@ -666,7 +675,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
 
             Flux::toast(
                 variant: 'success',
-                text: "Alokasi berhasil: " . $this->badgeTim($tim) . " → {$ruangan?->nama_ruangan}."
+                text: 'Alokasi berhasil: '.$this->badgeTim($tim)." → {$ruangan->nama_ruangan}."
             );
         }
 
@@ -678,21 +687,28 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     {
         $alokasi = AlokasiRuangan::with('tim')->find($alokasiId);
         if ($alokasi) {
-            $nama = $alokasi->tim?->nama_tim;
+            $tim = $alokasi->tim;
             $timId = $alokasi->tim_id;
             $dayOfWeek = $alokasi->tanggal->dayOfWeekIso;
 
-            // Jika ada periode aktif, hapus alokasi ruangan tim ini untuk hari yang sama sepanjang periode
             if ($this->periodeAktif && $this->periodeAktif->tanggal_mulai && $this->periodeAktif->tanggal_selesai) {
-                $allDates = $this->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
-                AlokasiRuangan::where('tim_id', $timId)
-                    ->whereIn('tanggal', $this->expandDateQueryFormats($allDates))
-                    ->delete();
+                $allDates = app(LraScheduler::class)->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
+                if (! empty($allDates)) {
+                    AlokasiRuangan::where('tim_id', $timId)
+                        ->where(function ($q) use ($allDates): void {
+                            foreach ($allDates as $d) {
+                                $q->orWhereDate('tanggal', $d);
+                            }
+                        })
+                        ->delete();
+                } else {
+                    $alokasi->delete();
+                }
 
-                Flux::toast(variant: 'success', text: "Alokasi ruangan tim " . $this->badgeTim($alokasi->tim) . " berhasil dihapus sepanjang periode.");
+                Flux::toast(variant: 'success', text: 'Alokasi ruangan tim '.$this->badgeTim($tim).' berhasil dihapus sepanjang periode.');
             } else {
                 $alokasi->delete();
-                Flux::toast(variant: 'success', text: "Alokasi ruangan tim " . $this->badgeTim($alokasi->tim) . " berhasil dihapus.");
+                Flux::toast(variant: 'success', text: 'Alokasi ruangan tim '.$this->badgeTim($tim).' berhasil dihapus.');
             }
         }
 
@@ -706,13 +722,22 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         }
 
         if ($this->periodeAktif && $this->periodeAktif->tanggal_mulai && $this->periodeAktif->tanggal_selesai) {
+            $scheduler = app(LraScheduler::class);
             $alokasis = AlokasiRuangan::whereIn('id', $alokasiIds)->get();
             foreach ($alokasis as $alokasi) {
                 $dayOfWeek = $alokasi->tanggal->dayOfWeekIso;
-                $allDates = $this->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
-                AlokasiRuangan::where('tim_id', $alokasi->tim_id)
-                    ->whereIn('tanggal', $this->expandDateQueryFormats($allDates))
-                    ->delete();
+                $allDates = $scheduler->getDatesForDayOfWeek($this->periodeAktif, $dayOfWeek);
+                if (! empty($allDates)) {
+                    AlokasiRuangan::where('tim_id', $alokasi->tim_id)
+                        ->where(function ($q) use ($allDates): void {
+                            foreach ($allDates as $d) {
+                                $q->orWhereDate('tanggal', $d);
+                            }
+                        })
+                        ->delete();
+                } else {
+                    $alokasi->delete();
+                }
             }
         } else {
             AlokasiRuangan::whereIn('id', $alokasiIds)->delete();
@@ -725,7 +750,6 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     {
         $this->hapusBulk($alokasiIds);
 
-        // Show success toast setelah selesai
         Flux::toast(
             variant: 'success',
             text: "Berhasil menghapus {$count} alokasi ruangan.",
@@ -734,17 +758,24 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     }
 
     /**
-     * Generate alokasi dengan strategi FAIR (LRA - Least Recently Allocated)
-     * Fokus: Distribusi adil penggunaan ruangan, setiap ruangan dipakai merata
+     * Generate alokasi dengan strategi FAIR (LRA - Least Recently Allocated).
      */
     public function generateFairAllocation(): void
     {
         $this->isGenerating = true;
         $this->showFairConfirmModal = false;
-        
+
         if (! $this->periodeAktif) {
             $this->isGenerating = false;
             Flux::toast(variant: 'danger', text: 'Tidak ada periode WFO yang aktif.');
+
+            return;
+        }
+
+        if (! Ruangan::where('status', 'tersedia')->exists()) {
+            $this->isGenerating = false;
+            Flux::toast(variant: 'danger', text: 'Tidak ada ruangan tersedia.');
+
             return;
         }
 
@@ -753,28 +784,28 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         $selesai = $this->periodeAktif->tanggal_selesai ? Carbon::parse($this->periodeAktif->tanggal_selesai) : $mulai->copy()->addDays(27);
         $tanggalList = $scheduler->expandTanggal($mulai, $selesai);
 
-        // Hapus alokasi lama untuk seluruh periode ini
-        AlokasiRuangan::whereBetween('tanggal', [
-            $mulai->toDateString(),
-            $selesai->toDateString(),
-        ])->delete();
-
         $hasil = $scheduler->generateAlokasiRuangan($tanggalList, $this->periodeAktif->id);
 
         if (empty($hasil)) {
             $this->isGenerating = false;
             Flux::toast(variant: 'warning', text: 'Tidak ada jadwal WFO tim yang ditemukan untuk dialokasikan.');
+
             return;
         }
 
-        AlokasiRuangan::insert(array_map(fn ($r) => [
-            'tim_id' => $r['tim_id'],
-            'ruangan_id' => $r['ruangan_id'],
-            'tanggal' => $r['tanggal'],
-            'expected_attendance' => $r['expected_attendance'] ?? null,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ], $hasil));
+        $now = now();
+        DB::transaction(function () use ($mulai, $selesai, $hasil, $now): void {
+            AlokasiRuangan::betweenDates($mulai, $selesai)->delete();
+
+            AlokasiRuangan::insert(array_map(fn (array $r): array => [
+                'tim_id' => $r['tim_id'],
+                'ruangan_id' => $r['ruangan_id'],
+                'tanggal' => $r['tanggal'],
+                'expected_attendance' => (int) ($r['expected_attendance'] ?? 0),
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $hasil));
+        });
 
         Flux::toast(
             variant: 'success',
@@ -787,87 +818,24 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
     }
 
     /**
-     * Generate alokasi dengan strategi BEST FIT
-     * Fokus: Maksimalkan utilisasi kapasitas ruangan, minimal waste space
+     * Generate alokasi dengan strategi BEST FIT (4-Tier + MAX_TIM_PER_RUANGAN).
      */
     public function generateBestFitAllocation(): void
     {
         $this->isGenerating = true;
         $this->showBestFitConfirmModal = false;
-        
+
         if (! $this->periodeAktif) {
             $this->isGenerating = false;
             Flux::toast(variant: 'danger', text: 'Tidak ada periode WFO yang aktif.');
+
             return;
         }
 
-        $start = Carbon::parse($this->tanggalMulaiMinggu);
-        $week1Tanggal = [];
-        for ($i = 0; $i < 5; $i++) {
-            $week1Tanggal[] = $start->copy()->addDays($i);
-        }
-
-        $namaHariIndo = ['senin', 'selasa', 'rabu', 'kamis', 'jumat'];
-        $timWfoPerHari = [];
-        
-        foreach ($week1Tanggal as $idx => $tgl) {
-            $hari = $namaHariIndo[$idx];
-            $tims = JadwalWfo::with('tim.personil')
-                ->where('periode_wfo_id', $this->periodeAktif->id)
-                ->where('hari', $hari)
-                ->whereHas('tim', fn($q) => $q->where('status', 'active')->whereNull('deleted_at'))
-                ->get()
-                ->pluck('tim')
-                ->filter()
-                ->sortByDesc(fn($t) => $t->personil->count());
-            
-            $timWfoPerHari[$hari] = $tims;
-        }
-
-        $ruanganList = Ruangan::where('status', 'tersedia')
-            ->orderBy('kapasitas', 'asc')
-            ->get();
-
-        if ($ruanganList->isEmpty()) {
+        if (! Ruangan::where('status', 'tersedia')->exists()) {
+            $this->isGenerating = false;
             Flux::toast(variant: 'danger', text: 'Tidak ada ruangan tersedia.');
-            $this->isGenerating = false;
-            return;
-        }
 
-        $dayPatternMap = [];
-        foreach ($timWfoPerHari as $hari => $tims) {
-            $allocatedRuangan = [];
-            foreach ($tims as $tim) {
-                $teamSize = $tim->personil->count();
-                $bestRoom = null;
-                $minWaste = PHP_INT_MAX;
-                
-                foreach ($ruanganList as $ruangan) {
-                    if (in_array($ruangan->id, $allocatedRuangan)) continue;
-                    
-                    if ($ruangan->kapasitas >= $teamSize) {
-                        $waste = $ruangan->kapasitas - $teamSize;
-                        if ($waste < $minWaste) {
-                            $minWaste = $waste;
-                            $bestRoom = $ruangan;
-                        }
-                    }
-                }
-                
-                if ($bestRoom) {
-                    $dayPatternMap[$hari][] = [
-                        'tim_id' => $tim->id,
-                        'ruangan_id' => $bestRoom->id,
-                        'expected_attendance' => $teamSize,
-                    ];
-                    $allocatedRuangan[] = $bestRoom->id;
-                }
-            }
-        }
-
-        if (empty($dayPatternMap)) {
-            Flux::toast(variant: 'warning', text: 'Tidak dapat mengalokasikan tim. Kapasitas ruangan tidak mencukupi.');
-            $this->isGenerating = false;
             return;
         }
 
@@ -876,34 +844,28 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         $selesai = $this->periodeAktif->tanggal_selesai ? Carbon::parse($this->periodeAktif->tanggal_selesai) : $mulai->copy()->addDays(27);
         $tanggalList = $scheduler->expandTanggal($mulai, $selesai);
 
-        AlokasiRuangan::whereBetween('tanggal', [
-            $mulai->toDateString(),
-            $selesai->toDateString(),
-        ])->delete();
+        $hasil = $scheduler->generateAlokasiRuanganBestFit($tanggalList, $this->periodeAktif->id);
 
-        $hasil = [];
-        foreach ($tanggalList as $tanggal) {
-            $namaHari = $scheduler->namaHariIndonesia($tanggal);
-            if (! isset($dayPatternMap[$namaHari])) continue;
+        if (empty($hasil)) {
+            $this->isGenerating = false;
+            Flux::toast(variant: 'warning', text: 'Tidak ada jadwal WFO tim yang ditemukan untuk dialokasikan.');
 
-            foreach ($dayPatternMap[$namaHari] as $item) {
-                $hasil[] = [
-                    'tim_id' => $item['tim_id'],
-                    'ruangan_id' => $item['ruangan_id'],
-                    'tanggal' => $tanggal->toDateString(),
-                    'expected_attendance' => $item['expected_attendance'],
-                ];
-            }
+            return;
         }
 
-        AlokasiRuangan::insert(array_map(fn ($r) => [
-            'tim_id' => $r['tim_id'],
-            'ruangan_id' => $r['ruangan_id'],
-            'tanggal' => $r['tanggal'],
-            'expected_attendance' => $r['expected_attendance'] ?? null,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ], $hasil));
+        $now = now();
+        DB::transaction(function () use ($mulai, $selesai, $hasil, $now): void {
+            AlokasiRuangan::betweenDates($mulai, $selesai)->delete();
+
+            AlokasiRuangan::insert(array_map(fn (array $r): array => [
+                'tim_id' => $r['tim_id'],
+                'ruangan_id' => $r['ruangan_id'],
+                'tanggal' => $r['tanggal'],
+                'expected_attendance' => (int) ($r['expected_attendance'] ?? 0),
+                'created_at' => $now,
+                'updated_at' => $now,
+            ], $hasil));
+        });
 
         Flux::toast(
             variant: 'success',
@@ -922,6 +884,8 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         draggingItem: null,
         dragOverRuanganId: null,
         dragOverTanggal: null,
+        dragOverAlokasiId: null,
+        maxTimPerRuangan: {{ \App\Services\LraScheduler::MAX_TIM_PER_RUANGAN }},
         overTrash: false,
         rows: [],
         pendingRows: null,
@@ -949,16 +913,13 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             
             // Listen for cache updates
             $wire.on('alokasiRowsUpdated', (data) => {
-                let newRows = [];
-                if (Array.isArray(data)) {
-                    newRows = Array.isArray(data[0]) ? data[0] : (data[0]?.rows || data);
-                } else if (data && typeof data === 'object') {
-                    newRows = data.rows || (Array.isArray(data[0]) ? data[0] : []);
-                }
-                const cleanRows = Array.isArray(newRows) ? newRows : [];
+                const payload = Array.isArray(data) ? (data[0] || {}) : (data || {});
+                const cleanRows = Array.isArray(payload) ? payload : (Array.isArray(payload.rows) ? payload.rows : []);
 
-                // Jika sedang ada drag aktif, jangan ganti rows sekarang karena akan merusak DOM node kartu yang sedang ditarik!
-                // Tunda update sampai drag selesai.
+                if (payload && payload.timWfoMap && typeof payload.timWfoMap === 'object') {
+                    this.timWfoMap = payload.timWfoMap;
+                }
+
                 if (this.isDragging) {
                     this.pendingRows = cleanRows;
                     return;
@@ -982,10 +943,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                     this.setCellFeedback(payload.oldRuanganId, payload.oldTanggal, type);
                 }
             });
-            
-            $wire.$watch('timWfoPerTanggal', val => {
-                this.timWfoMap = val;
-            });
+
             $wire.$watch('tanggalMulaiMinggu', () => {
                 this.resetScroll();
             });
@@ -1165,6 +1123,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             this.draggingItem = null;
             this.dragOverRuanganId = null;
             this.dragOverTanggal = null;
+            this.dragOverAlokasiId = null;
             this.overTrash = false;
             this.cleanupHeaderStyles();
             requestAnimationFrame(() => this.cleanupHeaderStyles());
@@ -1177,28 +1136,33 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             }
         },
 
+        isSameDayTarget(tanggal) {
+            if (!this.isDragging || !this.draggingItem || this.draggingItem.isMulti) return false;
+            return Boolean(tanggal) && this.draggingItem.tanggal === tanggal;
+        },
+
+        canJoinCell(ruanganId, tanggal) {
+            return this.getAllocations(ruanganId, tanggal).length < this.maxTimPerRuangan;
+        },
+
         getHeaderClass(tanggal) {
-            if (!this.isDragging || !this.draggingItem) {
+            if (!this.isDragging || !this.draggingItem || this.draggingItem.isMulti) {
                 return '';
             }
-            const timId = this.draggingItem.isMulti ? this.draggingItem.items?.[0]?.tim_id : this.draggingItem.tim_id;
-            if (this.isTeamWfoOnDate(timId, tanggal)) {
+            if (this.isSameDayTarget(tanggal)) {
                 return '!bg-emerald-500/20 dark:!bg-emerald-500/30 !text-emerald-800 dark:!text-emerald-200 !border-b-4 !border-b-emerald-500 shadow-sm';
-            } else {
-                return '!bg-rose-500/15 dark:!bg-rose-500/25 !text-rose-800 dark:!text-rose-200 !border-b-4 !border-b-rose-500';
             }
+            return '!bg-rose-500/15 dark:!bg-rose-500/25 !text-rose-800 dark:!text-rose-200 !border-b-4 !border-b-rose-500';
         },
 
         isHeaderAllowed(tanggal) {
-            if (!this.isDragging || !this.draggingItem) return false;
-            const timId = this.draggingItem.isMulti ? this.draggingItem.items?.[0]?.tim_id : this.draggingItem.tim_id;
-            return this.isTeamWfoOnDate(timId, tanggal);
+            if (!this.isDragging || !this.draggingItem || this.draggingItem.isMulti) return false;
+            return this.isSameDayTarget(tanggal);
         },
 
         isHeaderDisallowed(tanggal) {
-            if (!this.isDragging || !this.draggingItem) return false;
-            const timId = this.draggingItem.isMulti ? this.draggingItem.items?.[0]?.tim_id : this.draggingItem.tim_id;
-            return !this.isTeamWfoOnDate(timId, tanggal);
+            if (!this.isDragging || !this.draggingItem || this.draggingItem.isMulti) return false;
+            return !this.isSameDayTarget(tanggal);
         },
 
         getAvailableTeams(tanggal) {
@@ -1328,13 +1292,14 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
 
         // ✨ Drag-box selection
         startBoxSelection(event) {
-            // Jangan start box selection jika:
-            // 1. Click pada card alokasi
-            // 2. Click pada floating toolbar
-            if (event.target.closest('[data-alokasi-card]') || event.target.closest('[data-floating-toolbar]')) {
+            if (
+                event.button !== 0 ||
+                event.target === this.$refs.gridScroll ||
+                event.target.closest('[data-alokasi-card], [data-floating-toolbar], [data-pilih-tim], button, a, input, select, textarea, dialog, [data-flux-modal]')
+            ) {
                 return;
             }
-            
+
             this.isDrawingBox = true;
             this.boxStartX = event.clientX;
             this.boxStartY = event.clientY;
@@ -1416,12 +1381,12 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             }
 
             if (this.draggingItem.isMulti) {
-                const ids = this.draggingItem.ids;
+                const ids = [...this.draggingItem.ids];
                 // Optimistic: remove from rows
                 if (Array.isArray(this.rows)) {
                     this.rows = this.rows.filter(r => !ids.includes(r.id));
                 }
-                ids.forEach(id => $wire.hapusAlokasi(id));
+                $wire.hapusBulkWithToast(ids, ids.length);
                 this.selectedRowIds = [];
             } else {
                 // Optimistic: remove from rows
@@ -1450,7 +1415,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             const targetRuanganId = this.dragOverRuanganId;
             const targetTanggal = this.dragOverTanggal;
 
-            if (sourceRuanganId == targetRuanganId && sourceTanggal == targetTanggal) {
+            if (sourceTanggal !== targetTanggal || sourceRuanganId == targetRuanganId) {
                 this.clearSwapPreview();
                 return;
             }
@@ -1465,43 +1430,10 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                 return;
             }
 
-            // Validasi: Tim asal harus WFO di tanggal target
-            if (!this.isTeamWfoOnDate(this.draggingItem.tim_id, targetTanggal)) {
-                this.clearSwapPreview();
-                return;
-            }
-
-            // Validasi: Jika beda hari, tim target juga harus WFO di tanggal asal
-            if (sourceTanggal !== targetTanggal && !this.isTeamWfoOnDate(targetAlloc.tim_id, sourceTanggal)) {
-                this.clearSwapPreview();
-                return;
-            }
-
-            // Keduanya valid WFO! Hitung selisih koordinat antar cell
-            const sourceCell = document.querySelector(`[data-cell-id='${sourceRuanganId}_${sourceTanggal}']`);
-            const targetCell = document.querySelector(`[data-cell-id='${targetRuanganId}_${targetTanggal}']`);
-
-            if (sourceCell && targetCell) {
-                const sourceRect = sourceCell.getBoundingClientRect();
-                const targetRect = targetCell.getBoundingClientRect();
-                const deltaX = Math.round(sourceRect.left - targetRect.left);
-                const deltaY = Math.round(sourceRect.top - targetRect.top);
-
-                this.previewSwapTargetId = targetAlloc.id;
-                this.previewSwapTransform = `translate3d(${deltaX}px, ${deltaY}px, 0)`;
-            } else {
-                this.clearSwapPreview();
-            }
+            this.previewSwapTargetId = targetAlloc.id;
         },
 
         clearSwapPreview() {
-            if (this.previewSwapTargetId) {
-                const el = document.querySelector(`[data-alokasi-card='${this.previewSwapTargetId}']`);
-                if (el) {
-                    el.style.transition = 'none';
-                    el.style.transform = '';
-                }
-            }
             this.previewSwapTargetId = null;
             this.previewSwapTransform = '';
         },
@@ -1532,7 +1464,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         dropItem(event, targetRuanganId, targetTanggal) {
             event.preventDefault();
             this.stopAutoScrollLoop();
-            if (!this.draggingItem) {
+            if (!this.draggingItem || this.draggingItem.isMulti) {
                 this.resetDrag();
                 return;
             }
@@ -1540,84 +1472,81 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             const alokasiId = this.draggingItem.id;
             const sourceRuanganId = this.draggingItem.ruangan_id;
             const sourceTanggal = this.draggingItem.tanggal;
-            
+
             const overCard = event.target.closest('[data-alokasi-card]');
-            const targetAlokasiId = overCard ? parseInt(overCard.dataset.alokasiCard) : null;
-            
+            const targetAlokasiId = overCard ? parseInt(overCard.dataset.alokasiCard) : this.dragOverAlokasiId;
+
             this.resetDrag();
 
-            if (sourceRuanganId == targetRuanganId && sourceTanggal == targetTanggal) {
+            if (!targetTanggal || sourceTanggal !== targetTanggal) {
+                this.setCellFeedback(targetRuanganId, targetTanggal, 'error');
+                this.setCellFeedback(sourceRuanganId, sourceTanggal, 'error');
+                $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal || sourceTanggal, null);
                 return;
             }
 
-            // Temukan item asal di dalam array rows Alpine
+            if (sourceRuanganId == targetRuanganId) {
+                return;
+            }
+
             const sourceAlloc = Array.isArray(this.rows) ? this.rows.find(r => r.id === alokasiId) : null;
             if (!sourceAlloc) {
                 return;
             }
 
-            // Validasi apakah tim asal memiliki jadwal WFO pada tanggal target
-            if (!this.isTeamWfoOnDate(sourceAlloc.tim_id, targetTanggal)) {
-                this.setCellFeedback(targetRuanganId, targetTanggal, 'error');
-                this.setCellFeedback(sourceRuanganId, sourceTanggal, 'error');
-                $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal);
-                return;
-            }
-
-            // Jika didrop ke atas chip (targetAlokasiId), lakukan swap dengan chip tersebut
             let targetAlloc = null;
             if (targetAlokasiId) {
-                targetAlloc = this.rows.find(r => r.id === targetAlokasiId);
+                targetAlloc = this.rows.find(r => r.id === targetAlokasiId && r.ruangan_id == targetRuanganId && r.tanggal == targetTanggal);
             }
 
             if (targetAlloc) {
-                // Jangan lakukan apa-apa jika di drag ke tim yang sama
                 if (targetAlloc.tim_id === sourceAlloc.tim_id) {
                     return;
                 }
 
-                // Jika beda hari, validasi apakah tim target juga memiliki jadwal WFO pada hari asal
-                if (sourceTanggal !== targetTanggal && !this.isTeamWfoOnDate(targetAlloc.tim_id, sourceTanggal)) {
-                    this.setCellFeedback(targetRuanganId, targetTanggal, 'error');
-                    this.setCellFeedback(sourceRuanganId, sourceTanggal, 'error');
-                    $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal, targetAlokasiId);
-                    return;
-                }
-
-                // SWAP KEDUA TIM: tukar ruangan & tanggal secara langsung di memory
                 sourceAlloc.ruangan_id = targetRuanganId;
                 sourceAlloc.tanggal = targetTanggal;
 
                 targetAlloc.ruangan_id = sourceRuanganId;
                 targetAlloc.tanggal = sourceTanggal;
 
-                // Animasi visual kartu yang bertukar tempat
                 this.swappingIds = [sourceAlloc.id, targetAlloc.id];
 
-                // ✨ Highlight kedua cell hijau setelah sukses ditukar
                 this.setCellFeedback(targetRuanganId, targetTanggal, 'success');
                 this.setCellFeedback(sourceRuanganId, sourceTanggal, 'success');
-            } else {
-                // Geser ke ruangan kosong atau slot kosong di ruangan yang sama
-                sourceAlloc.ruangan_id = targetRuanganId;
-                sourceAlloc.tanggal = targetTanggal;
 
-                this.swappingIds = [sourceAlloc.id];
+                this.rows = [...this.rows];
 
-                // ✨ Highlight cell tujuan & asal hijau setelah sukses dipindah
-                this.setCellFeedback(targetRuanganId, targetTanggal, 'success');
-                this.setCellFeedback(sourceRuanganId, sourceTanggal, 'success');
+                setTimeout(() => {
+                    this.swappingIds = [];
+                }, 600);
+
+                $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal, targetAlloc.id);
+                return;
             }
 
-            // Trigger reaktifitas Alpine dengan array baru
+            if (!this.canJoinCell(targetRuanganId, targetTanggal)) {
+                this.setCellFeedback(targetRuanganId, targetTanggal, 'error');
+                this.setCellFeedback(sourceRuanganId, sourceTanggal, 'error');
+                $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal, null);
+                return;
+            }
+
+            sourceAlloc.ruangan_id = targetRuanganId;
+            sourceAlloc.tanggal = targetTanggal;
+
+            this.swappingIds = [sourceAlloc.id];
+
+            this.setCellFeedback(targetRuanganId, targetTanggal, 'success');
+            this.setCellFeedback(sourceRuanganId, sourceTanggal, 'success');
+
             this.rows = [...this.rows];
 
             setTimeout(() => {
                 this.swappingIds = [];
             }, 600);
 
-            // Jalankan atomic swap / pindah di backend
-            $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal, targetAlokasiId);
+            $wire.pindahRuangan(alokasiId, targetRuanganId, targetTanggal, null);
         }
     }"
     @mousedown="startBoxSelection($event)"
@@ -1708,7 +1637,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             @endif
 
             {{-- Dual Generate Buttons --}}
-            <div class="flex items-center gap-2" x-data="{ showStrategyInfo: false }">
+            <div class="relative flex items-center gap-2" x-data="{ showStrategyInfo: false }">
                 <flux:button 
                     variant="primary" 
                     icon="chart-bar"
@@ -1793,7 +1722,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                             1 Minggu Diulang
                         </span>
                     @else
-                        Rentang: {{ Carbon::parse($tanggalMulaiMinggu)->translatedFormat('d F Y') }} – {{ Carbon::parse($tanggalMulaiMinggu)->addDays(5)->translatedFormat('d F Y') }}
+                        Rentang: {{ Carbon::parse($tanggalMulaiMinggu)->translatedFormat('d F Y') }} – {{ Carbon::parse($tanggalMulaiMinggu)->addDays(4)->translatedFormat('d F Y') }}
                     @endif
                 </span>
             </div>
@@ -1861,12 +1790,12 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                     <span>{{ $h['nama'] }}</span>
                                     <template x-if="isDragging && draggingItem && isHeaderAllowed('{{ $h['tanggal'] }}')">
                                         <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-500 text-white shadow-xs animate-pulse">
-                                            ✓ Boleh
+                                            ✓ Hari Sama
                                         </span>
                                     </template>
                                     <template x-if="isDragging && draggingItem && isHeaderDisallowed('{{ $h['tanggal'] }}')">
                                         <span class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-500 text-white shadow-xs">
-                                            ✕ Bukan Hari WFO
+                                            ✕ Hari Lain
                                         </span>
                                     </template>
                                 </div>
@@ -1887,6 +1816,12 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                 <div class="font-semibold text-sm text-zinc-900 dark:text-zinc-100 leading-snug break-words">
                                     {{ $ruangan->nama_ruangan }}
                                 </div>
+                                @if ($ruangan->lokasi_gedung)
+                                    <div class="flex items-center gap-1 mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                        <flux:icon icon="map-pin" class="size-3 shrink-0 text-zinc-400" />
+                                        <span class="truncate">{{ $ruangan->lokasi_gedung }}</span>
+                                    </div>
+                                @endif
                                 <div class="flex items-center gap-1.5 mt-2">
                                     <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-zinc-100 dark:bg-zinc-700/60 text-zinc-600 dark:text-zinc-300 text-xs font-medium border border-zinc-200/80 dark:border-zinc-700/80 whitespace-nowrap shadow-2xs">
                                         <flux:icon icon="users" class="size-3.5 text-zinc-400 shrink-0" />
@@ -1903,12 +1838,12 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                     :class="{
                                         'ring-2 !ring-red-500 !bg-red-500/20 dark:!bg-red-500/30 rounded-lg !border-red-500 shadow-md animate-pulse': feedbackCells['{{ $ruangan->id }}_{{ $h['tanggal'] }}'] === 'error',
                                         'ring-2 !ring-emerald-500 !bg-emerald-500/20 dark:!bg-emerald-500/30 rounded-lg !border-emerald-500 shadow-md animate-pulse': feedbackCells['{{ $ruangan->id }}_{{ $h['tanggal'] }}'] === 'success',
-                                        'bg-emerald-500/10 dark:bg-emerald-500/15 !border-emerald-300/60 dark:!border-emerald-700/50': isDragging && draggingItem && isTeamWfoOnDate(draggingItem.tim_id, '{{ $h['tanggal'] }}') && (dragOverRuanganId != {{ $ruangan->id }} || dragOverTanggal != '{{ $h['tanggal'] }}'),
-                                        'opacity-40 bg-zinc-100/70 dark:bg-zinc-900/70 cursor-not-allowed': isDragging && draggingItem && !isTeamWfoOnDate(draggingItem.tim_id, '{{ $h['tanggal'] }}'),
-                                        'bg-[#3B71CA]/10 ring-2 ring-[#3B71CA] ring-inset rounded-lg': isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && !dragOverAlokasiId && (!draggingItem || isTeamWfoOnDate(draggingItem.tim_id, '{{ $h['tanggal'] }}')),
-                                        'bg-amber-500/15 ring-2 ring-amber-500 ring-inset rounded-lg': isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && dragOverAlokasiId && (!draggingItem || isTeamWfoOnDate(draggingItem.tim_id, '{{ $h['tanggal'] }}')),
-                                        'bg-red-500/15 ring-2 ring-red-500 ring-inset rounded-lg cursor-not-allowed': isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && draggingItem && !isTeamWfoOnDate(draggingItem.tim_id, '{{ $h['tanggal'] }}'),
-                                        '!z-40': previewSwapTargetId && getAllocation({{ $ruangan->id }}, '{{ $h['tanggal'] }}')?.id === previewSwapTargetId,
+                                        'bg-emerald-500/10 dark:bg-emerald-500/15 !border-emerald-300/60 dark:!border-emerald-700/50': isDragging && draggingItem && !draggingItem.isMulti && isSameDayTarget('{{ $h['tanggal'] }}') && (dragOverRuanganId != {{ $ruangan->id }} || dragOverTanggal != '{{ $h['tanggal'] }}'),
+                                        'opacity-40 bg-zinc-100/70 dark:bg-zinc-900/70 cursor-not-allowed': isDragging && draggingItem && !draggingItem.isMulti && !isSameDayTarget('{{ $h['tanggal'] }}'),
+                                        'bg-[#3B71CA]/10 ring-2 ring-[#3B71CA] ring-inset rounded-lg': isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && !dragOverAlokasiId && isSameDayTarget('{{ $h['tanggal'] }}') && canJoinCell({{ $ruangan->id }}, '{{ $h['tanggal'] }}'),
+                                        'bg-amber-500/15 ring-2 ring-amber-500 ring-inset rounded-lg': isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && dragOverAlokasiId && isSameDayTarget('{{ $h['tanggal'] }}'),
+                                        'bg-red-500/15 ring-2 ring-red-500 ring-inset rounded-lg cursor-not-allowed': isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && draggingItem && !draggingItem.isMulti && (!isSameDayTarget('{{ $h['tanggal'] }}') || (!dragOverAlokasiId && !canJoinCell({{ $ruangan->id }}, '{{ $h['tanggal'] }}'))),
+                                        '!z-40': previewSwapTargetId && getAllocations({{ $ruangan->id }}, '{{ $h['tanggal'] }}').some(a => a.id === previewSwapTargetId),
                                         'bg-[#3B71CA]/5 dark:bg-[#3B71CA]/5': !isDragging && {{ $h['is_today'] ? 'true' : 'false' }}
                                     }"
                                     @dragover.prevent="dragOver($event, {{ $ruangan->id }}, '{{ $h['tanggal'] }}')"
@@ -1916,7 +1851,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                 >
                                     {{-- Swap Indicator Badge on Hover when allowed --}}
                                     <div
-                                        x-show="isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && dragOverAlokasiId && draggingItem && draggingItem.id !== dragOverAlokasiId && isTeamWfoOnDate(draggingItem.tim_id, '{{ $h['tanggal'] }}')"
+                                        x-show="isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && dragOverAlokasiId && draggingItem && draggingItem.id !== dragOverAlokasiId && isSameDayTarget('{{ $h['tanggal'] }}')"
                                         x-cloak
                                         class="absolute inset-x-2 -top-2.5 z-30 flex items-center justify-center pointer-events-none"
                                     >
@@ -1925,20 +1860,6 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                                 <path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
                                             </svg>
                                             Tukar Ruangan
-                                        </span>
-                                    </div>
-
-                                    {{-- Ghost Dropzone in target cell while target card is preview-swapped --}}
-                                    <div
-                                        x-show="isDragging && dragOverRuanganId == {{ $ruangan->id }} && dragOverTanggal == '{{ $h['tanggal'] }}' && previewSwapTargetId"
-                                        x-cloak
-                                        class="absolute inset-2 border-2 border-dashed border-amber-400 dark:border-amber-500 bg-amber-500/10 dark:bg-amber-500/15 rounded-xl flex items-center justify-center pointer-events-none z-10 transition-all duration-200"
-                                    >
-                                        <span class="text-xs font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1.5 animate-pulse">
-                                            <svg class="size-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
-                                                <path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
-                                            </svg>
-                                            Lepas untuk Tukar
                                         </span>
                                     </div>
 
@@ -1966,10 +1887,16 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                                         isSelected(alokasi.id) ? 'ring-2 ring-blue-500 hover:ring-2 hover:ring-blue-500' : 'hover:ring-1 hover:ring-current',
                                                         (draggingItem && ((draggingItem.id === alokasi.id) || (draggingItem.isMulti && draggingItem.ids?.includes(alokasi.id)))) && 'opacity-40',
                                                         swappingIds.includes(alokasi.id) && 'ring-2 ring-emerald-500 dark:ring-emerald-400 shadow-md',
-                                                        (previewSwapTargetId === alokasi.id) && 'z-50 shadow-2xl ring-2 ring-amber-400 dark:ring-amber-500 opacity-90'
+                                                        (previewSwapTargetId === alokasi.id) && 'ring-2 ring-amber-400 dark:ring-amber-500 scale-[0.98] shadow-lg'
                                                     ]"
-                                                    :style="(previewSwapTargetId && previewSwapTargetId === alokasi.id) ? ('transform: ' + previewSwapTransform + '; transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.3s ease; pointer-events: none;') : ''"
                                                 >
+                                                    <span
+                                                        x-show="previewSwapTargetId === alokasi.id"
+                                                        x-cloak
+                                                        class="absolute -top-2 -right-1.5 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-500 text-white shadow-sm pointer-events-none"
+                                                    >
+                                                        ⇄ Tukar
+                                                    </span>
                                                     <div class="flex items-start justify-between gap-1.5">
                                                         <div class="min-w-0 flex-1">
                                                             <div class="font-semibold text-xs truncate leading-tight" x-text="alokasi.nama_tim"></div>
@@ -1993,9 +1920,14 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                             </div>
                                         </template>
 
-                                        {{-- Empty Slot / Add Button (Tampil di bawah tim atau sendirian jika kosong) --}}
-                                        <div class="h-full flex flex-col items-center justify-center p-2 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-700/60 hover:border-blue-400 dark:hover:border-blue-600 hover:bg-blue-50/20 dark:hover:bg-blue-950/20 transition-all mt-1">
-                                            <div x-data="{ openMenu: false }" class="relative w-full">
+                                        {{-- Empty Slot / Add Button (Tampil hanya jika dalam periode & < MAX_TIM_PER_RUANGAN) --}}
+                                        @if ($h['in_periode'])
+                                            <div
+                                                data-pilih-tim
+                                                x-show="getAllocations({{ $ruangan->id }}, '{{ $h['tanggal'] }}').length < maxTimPerRuangan"
+                                                class="h-full flex flex-col items-center justify-center p-2 rounded-lg border border-dashed border-zinc-200 dark:border-zinc-700/60 hover:border-blue-400 dark:hover:border-blue-600 hover:bg-blue-50/20 dark:hover:bg-blue-950/20 transition-all mt-1"
+                                            >
+                                                <div x-data="{ openMenu: false }" class="relative w-full text-center">
                                                     <button
                                                         type="button"
                                                         @click="openMenu = !openMenu"
@@ -2010,7 +1942,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                                         x-show="openMenu"
                                                         @click.outside="openMenu = false"
                                                         x-transition
-                                                        class="absolute z-30 mt-1 left-1/2 -translate-x-1/2 w-48 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 shadow-lg py-1.5 text-xs"
+                                                        class="absolute z-40 {{ $loop->parent->remaining < 2 ? 'bottom-full mb-1' : 'mt-1' }} left-1/2 -translate-x-1/2 w-48 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 shadow-lg py-1.5 text-xs text-left"
                                                     >
                                                         <div class="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Tim WFO Hari Ini</div>
                                                         <template x-for="tim in getAvailableTeams('{{ $h['tanggal'] }}')" :key="tim.id">
@@ -2029,14 +1961,22 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                                                     </div>
                                                 </div>
                                             </div>
-                                        </div>
+
+                                            <div
+                                                x-show="getAllocations({{ $ruangan->id }}, '{{ $h['tanggal'] }}').length >= maxTimPerRuangan"
+                                                x-cloak
+                                                class="text-[10px] text-center text-zinc-400 dark:text-zinc-500 pt-0.5 select-none"
+                                            >
+                                                Maks 2 tim (drag ke kartu untuk tukar)
+                                            </div>
+                                        @endif
                                     </div>
                                 </td>
                             @endforeach
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="7" class="p-8 text-center text-zinc-400">
+                            <td colspan="6" class="p-8 text-center text-zinc-400">
                                 Belum ada data ruangan aktif. Silakan tambahkan ruangan di menu Manajemen Ruangan.
                             </td>
                         </tr>
@@ -2090,23 +2030,23 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
         </div>
     </div>
 
-    {{-- ✨ Floating Trash Drop Zone --}}
+    {{-- ✨ Floating Trash Drop Zone (diposisikan di top-center agar tidak menutupi baris ruangan paling bawah saat drag) --}}
     <div
         x-cloak
         x-show="isDragging"
         x-transition:enter="transition ease-out duration-200"
-        x-transition:enter-start="opacity-0 translate-y-6"
+        x-transition:enter-start="opacity-0 -translate-y-4"
         x-transition:enter-end="opacity-100 translate-y-0"
         x-transition:leave="transition ease-in duration-150"
         x-transition:leave-start="opacity-100 translate-y-0"
-        x-transition:leave-end="opacity-0 translate-y-6"
+        x-transition:leave-end="opacity-0 -translate-y-4"
         @dragover.prevent="overTrash = true"
         @dragleave="overTrash = false"
         @drop.prevent="dropKeTrash()"
         :class="overTrash
             ? 'border-red-500 bg-red-600 text-white scale-105 shadow-red-500/40'
             : 'border-red-400/70 bg-zinc-900/90 text-white shadow-2xl border-dashed'"
-        class="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center justify-center gap-2.5 px-8 py-3.5 rounded-2xl border-2 backdrop-blur-md transition-all cursor-pointer select-none"
+        class="fixed top-3 left-1/2 -translate-x-1/2 z-50 flex items-center justify-center gap-2.5 px-8 py-3 rounded-2xl border-2 backdrop-blur-md transition-all cursor-pointer select-none"
     >
         <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
@@ -2145,7 +2085,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                     </flux:text>
                 </div>
                 <ul class="text-sm text-amber-800 dark:text-amber-200 space-y-1.5 list-disc list-inside">
-                    <li>Semua alokasi ruangan untuk <strong>minggu ini</strong> akan dihapus</li>
+                    <li>Semua alokasi ruangan untuk <strong>periode aktif ini</strong> akan dihapus</li>
                     <li>Sistem akan generate alokasi baru berdasarkan jadwal WFO yang ada</li>
                     <li>Proses ini tidak bisa di-undo</li>
                 </ul>
@@ -2206,7 +2146,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                     </flux:text>
                 </div>
                 <ul class="text-sm text-amber-800 dark:text-amber-200 space-y-1.5 list-disc list-inside">
-                    <li>Semua alokasi ruangan untuk <strong>minggu ini</strong> akan dihapus</li>
+                    <li>Semua alokasi ruangan untuk <strong>periode aktif ini</strong> akan dihapus</li>
                     <li>Sistem akan generate alokasi baru dengan distribusi merata antar ruangan</li>
                     <li>Proses ini tidak bisa di-undo</li>
                 </ul>
@@ -2273,7 +2213,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                 <div x-show="mode === 'periode'" x-data="{
                     open: false,
                     selectedId: '{{ $this->periodeAktif?->id ?? ($this->daftarPeriode->first()?->id ?? '') }}',
-                    selectedLabel: '{{ $this->periodeAktif ? ($this->periodeAktif->nama . ' (' . $this->periodeAktif->tanggal_mulai?->format('d M Y') . ' - ' . $this->periodeAktif->tanggal_selesai?->format('d M Y') . ')' . ($this->periodeAktif->status === 'aktif' ? ' • [Aktif]' : '')) : ($this->daftarPeriode->first() ? ($this->daftarPeriode->first()->nama . ' (' . $this->daftarPeriode->first()->tanggal_mulai?->format('d M Y') . ' - ' . $this->daftarPeriode->first()->tanggal_selesai?->format('d M Y') . ')') : 'Pilih Periode') }}'
+                    selectedLabel: '{{ $this->periodeAktif ? (($this->periodeAktif->keterangan ?: 'Periode #' . $this->periodeAktif->id) . ' (' . $this->periodeAktif->tanggal_mulai?->format('d M Y') . ' - ' . $this->periodeAktif->tanggal_selesai?->format('d M Y') . ')' . ($this->periodeAktif->status === 'aktif' ? ' • [Aktif]' : '')) : ($this->daftarPeriode->first() ? (($this->daftarPeriode->first()->keterangan ?: 'Periode #' . $this->daftarPeriode->first()->id) . ' (' . $this->daftarPeriode->first()->tanggal_mulai?->format('d M Y') . ' - ' . $this->daftarPeriode->first()->tanggal_selesai?->format('d M Y') . ')') : 'Pilih Periode') }}'
                 }" @click.outside="open = false" class="relative">
                     <input type="hidden" name="periode_wfo_id" :value="selectedId">
                     
@@ -2289,7 +2229,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                     <div x-show="open" x-transition class="absolute z-50 mt-1 w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 shadow-xl py-1 max-h-60 overflow-y-auto">
                         @foreach ($this->daftarPeriode as $p)
                             @php
-                                $pLabel = $p->nama . ' (' . $p->tanggal_mulai?->format('d M Y') . ' - ' . $p->tanggal_selesai?->format('d M Y') . ')' . ($p->status === 'aktif' ? ' • [Aktif]' : '');
+                                $pLabel = ($p->keterangan ?: 'Periode #' . $p->id) . ' (' . $p->tanggal_mulai?->format('d M Y') . ' - ' . $p->tanggal_selesai?->format('d M Y') . ')' . ($p->status === 'aktif' ? ' • [Aktif]' : '');
                             @endphp
                             <button type="button" 
                                 @click="selectedId = '{{ $p->id }}'; selectedLabel = '{{ addslashes($pLabel) }}'; open = false"
@@ -2307,16 +2247,23 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                     </flux:description>
                 </div>
 
+                @php
+                    $seninGrid = collect($this->daftarHariMingguIni)->firstWhere('kode', 'senin')['tanggal'] ?? '';
+                    $exportMingguStart = $seninGrid !== ''
+                        ? \Carbon\Carbon::parse($seninGrid)->startOfWeek(\Carbon\Carbon::MONDAY)
+                        : \Carbon\Carbon::parse($this->tanggalMulaiMinggu)->startOfWeek(\Carbon\Carbon::MONDAY);
+                    $exportMingguEnd = $exportMingguStart->copy()->addDays(4);
+                @endphp
                 <div x-show="mode === 'minggu'" x-cloak class="p-3 bg-zinc-50 dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 text-sm">
                     <div class="font-medium text-zinc-800 dark:text-zinc-200">
                         Minggu yang sedang dilihat:
                     </div>
                     <div class="text-xs text-zinc-500 mt-0.5">
-                        {{ \Carbon\Carbon::parse($this->tanggalMulaiMinggu)->isoFormat('D MMMM Y') }} s.d. {{ \Carbon\Carbon::parse($this->tanggalMulaiMinggu)->addDays(5)->isoFormat('D MMMM Y') }}
+                        {{ $exportMingguStart->isoFormat('D MMMM Y') }} s.d. {{ $exportMingguEnd->isoFormat('D MMMM Y') }}
                     </div>
                     <input type="hidden" name="custom_tanggal" :value="mode === 'minggu' ? '1' : '0'">
-                    <input type="hidden" name="tanggal_mulai" value="{{ $this->tanggalMulaiMinggu }}">
-                    <input type="hidden" name="tanggal_selesai" value="{{ \Carbon\Carbon::parse($this->tanggalMulaiMinggu)->addDays(5)->toDateString() }}">
+                    <input type="hidden" name="tanggal_mulai" value="{{ $exportMingguStart->toDateString() }}">
+                    <input type="hidden" name="tanggal_selesai" value="{{ $exportMingguEnd->toDateString() }}">
                 </div>
             </div>
 
@@ -2381,7 +2328,7 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
                         <input type="checkbox" name="include_wfo" value="1" x-model="wfo" class="mt-0.5 rounded border-zinc-300 dark:border-zinc-600 text-blue-600 shadow-sm focus:ring-blue-500">
                         <div class="text-sm">
                             <div class="font-medium text-zinc-900 dark:text-zinc-100">Jadwal WFO Mingguan (Lampiran 1)</div>
-                            <div class="text-xs text-zinc-500 dark:text-zinc-400">Matriks pembagian hari WFO tim Senin s.d. Sabtu</div>
+                            <div class="text-xs text-zinc-500 dark:text-zinc-400">Matriks pembagian hari WFO tim Senin s.d. Jumat</div>
                         </div>
                     </label>
 
@@ -2454,18 +2401,31 @@ new #[Title('Alokasi Ruangan')] #[Layout('layouts.admin')] class extends Compone
             const observer = new MutationObserver((mutations) => {
                 mutations.forEach(mutation => {
                     const processNode = (node) => {
-                        if (node.nodeValue && node.nodeValue.includes('[[TIM:')) {
-                            let replaced = false;
-                            let newValue = node.nodeValue.replace(/\[\[TIM:(.*?):(\d+)\]\]/g, (match, text, index) => {
-                                replaced = true;
-                                let classes = timColors[parseInt(index)] || timColors[0];
-                                return `<strong class="px-1.5 py-0.5 rounded text-[11px] font-bold mx-0.5 shadow-sm inline-block ${classes}">${text}</strong>`;
-                            });
-                            if (replaced) {
-                                const span = document.createElement('span');
-                                span.innerHTML = newValue;
-                                node.parentNode.replaceChild(span, node);
+                        if (!node.nodeValue || !node.nodeValue.includes('[[TIM:')) return;
+                        const regex = /\[\[TIM:(.*?):(\d+)\]\]/g;
+                        const fragment = document.createDocumentFragment();
+                        let lastIndex = 0;
+                        let match;
+                        let replaced = false;
+
+                        while ((match = regex.exec(node.nodeValue)) !== null) {
+                            replaced = true;
+                            if (match.index > lastIndex) {
+                                fragment.appendChild(document.createTextNode(node.nodeValue.slice(lastIndex, match.index)));
                             }
+                            const strong = document.createElement('strong');
+                            const classes = timColors[parseInt(match[2], 10)] || timColors[0];
+                            strong.className = `px-1.5 py-0.5 rounded text-[11px] font-bold mx-0.5 shadow-sm inline-block ${classes}`;
+                            strong.textContent = match[1];
+                            fragment.appendChild(strong);
+                            lastIndex = regex.lastIndex;
+                        }
+
+                        if (replaced) {
+                            if (lastIndex < node.nodeValue.length) {
+                                fragment.appendChild(document.createTextNode(node.nodeValue.slice(lastIndex)));
+                            }
+                            node.parentNode?.replaceChild(fragment, node);
                         }
                     };
 

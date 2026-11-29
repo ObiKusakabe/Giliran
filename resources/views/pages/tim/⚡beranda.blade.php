@@ -1,5 +1,6 @@
 <?php
 
+use App\Helpers\DevModeHelper;
 use App\Models\AlokasiRuangan;
 use App\Models\JadwalAdzanKitab;
 use App\Models\JadwalBriefing;
@@ -7,6 +8,7 @@ use App\Models\JadwalWfo;
 use App\Models\Notifikasi;
 use App\Models\PeriodeWfo;
 use App\Models\Personil;
+use App\Services\LraScheduler;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Title;
@@ -35,14 +37,21 @@ new #[Title('Beranda')] #[Layout('layouts.app')] class extends Component {
         }
 
         $periode = PeriodeWfo::where('status', 'aktif')->first();
-
         if (! $periode) {
             return false;
         }
 
-        // Use dev mode aware time
-        $currentTime = \App\Helpers\DevModeHelper::now();
-        $namaHari = strtolower($currentTime->locale('id')->dayName);
+        $currentTime = DevModeHelper::now();
+        $scheduler = app(LraScheduler::class);
+
+        if (! $scheduler->isDateInPeriode($periode, $currentTime)) {
+            return false;
+        }
+
+        $namaHari = LraScheduler::ISO_TO_HARI[$currentTime->dayOfWeekIso] ?? null;
+        if (! $namaHari) {
+            return false;
+        }
 
         return JadwalWfo::where('periode_wfo_id', $periode->id)
             ->where('tim_id', $this->timId)
@@ -58,13 +67,26 @@ new #[Title('Beranda')] #[Layout('layouts.app')] class extends Component {
             return null;
         }
 
-        // Use dev mode aware time
-        $currentTime = \App\Helpers\DevModeHelper::now();
-
-        return AlokasiRuangan::with('ruangan')
+        return AlokasiRuangan::with(['ruangan' => fn ($q) => $q->withTrashed()])
             ->where('tim_id', $this->timId)
-            ->where('tanggal', $currentTime->toDateString())
+            ->forDate(DevModeHelper::now())
             ->first();
+    }
+
+    /** Jumlah tim lain yang berbagi ruangan yang sama hari ini */
+    #[Computed]
+    public function rekanSeruanganCount(): int
+    {
+        if (! $this->timId || ! $this->alokasiHariIni) {
+            return 0;
+        }
+
+        return AlokasiRuangan::withoutGlobalScope('tim_isolation')
+            ->where('ruangan_id', $this->alokasiHariIni->ruangan_id)
+            ->forDate(DevModeHelper::now())
+            ->where('tim_id', '!=', $this->timId)
+            ->whereHas('tim', fn ($q) => $q->where('status', 'active')->whereNull('deleted_at'))
+            ->count();
     }
 
     /** Jadwal terdekat (hari ini atau besok) */
@@ -391,7 +413,7 @@ new #[Title('Beranda')] #[Layout('layouts.app')] class extends Component {
     {{-- Greeting --}}
     <div class="mb-6">
         <flux:heading size="xl" class="!text-2xl font-bold">Halo, {{ $this->tim?->nama_tim ?? auth()->user()->name }}</flux:heading>
-        <flux:text class="text-zinc-500 dark:text-zinc-400">{{ now()->locale('id')->isoFormat('dddd, D MMMM YYYY') }}</flux:text>
+        <flux:text class="text-zinc-500 dark:text-zinc-400">{{ DevModeHelper::now()->locale('id')->isoFormat('dddd, D MMMM YYYY') }}</flux:text>
     </div>
 
     @if (! $this->timId)
@@ -418,9 +440,21 @@ new #[Title('Beranda')] #[Layout('layouts.app')] class extends Component {
                             </flux:badge>
                             
                             @if ($this->alokasiHariIni)
-                                <div class="flex items-center gap-2 text-sm">
-                                    <flux:icon.map-pin class="w-4 h-4 text-zinc-400" />
-                                    <flux:text>{{ $this->alokasiHariIni->ruangan->nama_ruangan ?? 'Belum dialokasikan' }}</flux:text>
+                                <div class="flex items-center gap-2 text-sm flex-wrap">
+                                    <flux:icon.map-pin class="w-4 h-4 text-zinc-400 shrink-0" />
+                                    <flux:text class="font-medium text-zinc-800 dark:text-zinc-200">
+                                        {{ $this->alokasiHariIni->ruangan?->nama_ruangan ?? 'Ruangan tidak tersedia' }}
+                                    </flux:text>
+                                    @if ($this->alokasiHariIni->ruangan?->lokasi_gedung)
+                                        <span class="text-xs text-zinc-500 dark:text-zinc-400">
+                                            ({{ $this->alokasiHariIni->ruangan->lokasi_gedung }})
+                                        </span>
+                                    @endif
+                                    @if ($this->rekanSeruanganCount > 0)
+                                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800">
+                                            Berbagi dengan {{ $this->rekanSeruanganCount }} tim lain
+                                        </span>
+                                    @endif
                                 </div>
                             @else
                                 <flux:text class="text-sm text-amber-600 dark:text-amber-400">
@@ -438,6 +472,11 @@ new #[Title('Beranda')] #[Layout('layouts.app')] class extends Component {
                             </flux:text>
                         </div>
                     @endif
+                    <div class="mt-2">
+                        <a href="{{ route('tim.ruangan') }}" wire:navigate class="inline-flex items-center text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline">
+                            Lihat detail & jadwal ruangan →
+                        </a>
+                    </div>
                 </div>
             </div>
         </flux:card>

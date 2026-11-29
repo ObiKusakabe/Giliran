@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Carbon;
@@ -30,6 +32,7 @@ class AlokasiRuangan extends Model
     {
         return [
             'tanggal' => 'date',
+            'expected_attendance' => 'integer',
         ];
     }
 
@@ -60,6 +63,40 @@ class AlokasiRuangan extends Model
     }
 
     /**
+     * Filter alokasi untuk satu tanggal spesifik secara portable (MySQL & SQLite).
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
+     */
+    public function scopeForDate(Builder $query, CarbonInterface|string $date): Builder
+    {
+        $dateStr = $date instanceof CarbonInterface
+            ? $date->toDateString()
+            : Carbon::parse($date)->toDateString();
+
+        return $query->whereDate('tanggal', $dateStr);
+    }
+
+    /**
+     * Filter alokasi pada rentang tanggal inklusif secara portable (MySQL & SQLite).
+     *
+     * @param  Builder<self>  $query
+     * @return Builder<self>
+     */
+    public function scopeBetweenDates(Builder $query, CarbonInterface|string $start, CarbonInterface|string $end): Builder
+    {
+        $startStr = $start instanceof CarbonInterface
+            ? $start->toDateString()
+            : Carbon::parse($start)->toDateString();
+        $endStr = $end instanceof CarbonInterface
+            ? $end->toDateString()
+            : Carbon::parse($end)->toDateString();
+
+        return $query->whereDate('tanggal', '>=', $startStr)
+            ->whereDate('tanggal', '<=', $endStr);
+    }
+
+    /**
      * FASE 4.4: Calculate capacity utilization percentage.
      *
      * @return float Percentage (0-100+), can exceed 100 if overbooked
@@ -78,7 +115,7 @@ class AlokasiRuangan extends Model
      */
     public function isOverCapacity(): bool
     {
-        return $this->expected_attendance > ($this->ruangan->kapasitas ?? 0);
+        return (int) $this->expected_attendance > ($this->ruangan?->kapasitas ?? 0);
     }
 
     /**

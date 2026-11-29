@@ -119,7 +119,7 @@ new #[Title('Tim')] #[Layout('layouts.admin')] class extends Component
                         ->where('jadwal_wfo.periode_wfo_id', $periodeAktif->id)
                         ->where('jadwal_wfo.hari', $hariIni);
                 })
-                ->selectRaw('tim.*, IF(jadwal_wfo.id IS NOT NULL, 1, 0) as is_wfo_today')
+                ->selectRaw('tim.*, CASE WHEN jadwal_wfo.id IS NOT NULL THEN 1 ELSE 0 END as is_wfo_today')
                 ->orderByDesc('is_wfo_today');
             })
             ->orderBy('tim.nama_tim')

@@ -8,6 +8,7 @@ use App\Models\Tim;
 use App\Services\LraScheduler;
 use Carbon\Carbon;
 use Flux\Flux;
+use Illuminate\Support\Facades\DB;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Title;
@@ -66,7 +67,10 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
     #[Computed]
     public function semuaTim()
     {
-        return Tim::orderBy('nama_tim')->get(['id', 'nama_tim']);
+        return Tim::where('status', 'active')
+            ->whereNull('deleted_at')
+            ->orderBy('nama_tim')
+            ->get(['id', 'nama_tim']);
     }
 
     /**
@@ -189,7 +193,11 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
         $dates = $this->getDatesForHari($periode, $hari);
         if (! empty($dates)) {
             AlokasiRuangan::where('tim_id', $timId)
-                ->whereIn('tanggal', $this->expandDateQueryFormats($dates))
+                ->where(function ($query) use ($dates): void {
+                    foreach ($dates as $d) {
+                        $query->orWhereDate('tanggal', $d);
+                    }
+                })
                 ->delete();
         }
 
@@ -216,7 +224,11 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
             $dates = $this->getDatesForHari($periode, $row->hari);
             if (! empty($dates)) {
                 AlokasiRuangan::where('tim_id', $row->tim_id)
-                    ->whereIn('tanggal', $this->expandDateQueryFormats($dates))
+                    ->where(function ($query) use ($dates): void {
+                        foreach ($dates as $d) {
+                            $query->orWhereDate('tanggal', $d);
+                        }
+                    })
                     ->delete();
             }
         }
@@ -274,7 +286,11 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
         $datesAsal = $this->getDatesForHari($periode, $hariAsal);
         if (! empty($datesAsal)) {
             AlokasiRuangan::where('tim_id', $timId)
-                ->whereIn('tanggal', $this->expandDateQueryFormats($datesAsal))
+                ->where(function ($query) use ($datesAsal): void {
+                    foreach ($datesAsal as $d) {
+                        $query->orWhereDate('tanggal', $d);
+                    }
+                })
                 ->delete();
         }
 
@@ -338,70 +354,32 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
             return;
         }
 
-        $dates = $this->getDatesForHari($periode, $hari);
+        $targetIso = self::ISO_HARI_MAP[$hari] ?? null;
+        if (! $targetIso) {
+            return;
+        }
+
+        $scheduler = app(LraScheduler::class);
+        $dates = $scheduler->getDatesForDayOfWeek($periode, $targetIso);
         if (empty($dates)) {
             return;
         }
 
-        $availableRuangan = Ruangan::where('status', 'tersedia')->orderBy('id')->get();
-        if ($availableRuangan->isEmpty()) {
+        $expectedAttendance = $scheduler->hitungExpectedAttendance($timId);
+        $freeRuangan = $scheduler->pilihRuanganUntukSatuHari($dates[0], $expectedAttendance, $timId);
+
+        if (! $freeRuangan) {
             return;
         }
 
-        $tim = Tim::withCount('personil')->find($timId);
-        $expectedAttendance = $tim?->personil_count ?? 0;
-
-        // Cari total expected attendance tiap ruangan pada tanggal target
-        // Kita cukup cek salah satu tanggal, karena polanya mingguan, tapi untuk amannya kita query untuk semua dates
-        $expandedDates = $this->expandDateQueryFormats($dates);
-        
-        $occupiedRuangan = AlokasiRuangan::whereIn('tanggal', $expandedDates)
-            ->select('ruangan_id', DB::raw('SUM(expected_attendance) as total_attendance'))
-            ->groupBy('ruangan_id')
-            ->pluck('total_attendance', 'ruangan_id')
-            ->toArray();
-
-        $freeRuangan = null;
-        
-        // Cari ruangan yang sisa kapasitasnya cukup
-        foreach ($availableRuangan as $ruangan) {
-            $used = $occupiedRuangan[$ruangan->id] ?? 0;
-            $sisa = $ruangan->kapasitas - $used;
-            if ($sisa >= $expectedAttendance) {
-                $freeRuangan = $ruangan;
-                break;
-            }
-        }
-        
-        // Fallback: Jika tidak ada yang cukup, cari yang sisa kapasitasnya paling besar
-        if (! $freeRuangan) {
-            $maxSisa = -9999;
-            foreach ($availableRuangan as $ruangan) {
-                $used = $occupiedRuangan[$ruangan->id] ?? 0;
-                $sisa = $ruangan->kapasitas - $used;
-                if ($sisa > $maxSisa) {
-                    $maxSisa = $sisa;
-                    $freeRuangan = $ruangan;
-                }
-            }
-        }
-
-        if ($freeRuangan) {
-            $records = [];
-            $now = now();
+        DB::transaction(function () use ($dates, $timId, $freeRuangan, $expectedAttendance): void {
             foreach ($dates as $tgl) {
-                $records[] = [
-                    'tim_id' => $timId,
-                    'ruangan_id' => $freeRuangan->id,
-                    'tanggal' => $tgl,
-                    'expected_attendance' => $expectedAttendance,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ];
+                AlokasiRuangan::updateOrCreate(
+                    ['tim_id' => $timId, 'tanggal' => $tgl],
+                    ['ruangan_id' => $freeRuangan->id, 'expected_attendance' => $expectedAttendance]
+                );
             }
-
-            AlokasiRuangan::insert($records);
-        }
+        });
     }
     
     /**
@@ -487,86 +465,67 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
         // Tentukan jumlah tim per hari (max 6, atau semua tim jika kurang dari 6)
         $timPerHari = min(6, $jumlahTim);
 
-        // Hapus jadwal lama untuk periode ini
-        JadwalWfo::where('periode_wfo_id', $this->periodeId)->delete();
+        $createdCount = 0;
 
-        // Hapus alokasi ruangan lama untuk periode ini agar sinkron
-        if ($periode->tanggal_mulai && $periode->tanggal_selesai) {
-            AlokasiRuangan::whereBetween('tanggal', [
-                $periode->tanggal_mulai->toDateString(),
-                $periode->tanggal_selesai->toDateString(),
-            ])->delete();
-        }
+        DB::transaction(function () use ($periode, $semuaTim, $timPerHari, &$createdCount): void {
+            // Hapus jadwal lama untuk periode ini
+            JadwalWfo::where('periode_wfo_id', $this->periodeId)->delete();
 
-        // Track frekuensi alokasi per tim (LRA algorithm)
-        $timFrequency = [];
-        foreach ($semuaTim as $tim) {
-            $timFrequency[$tim->id] = 0;
-        }
-
-        $created = [];
-
-        // Generate untuk setiap hari
-        foreach (self::HARI as $hari) {
-            // Sort tim berdasarkan frekuensi (ascending) dengan shuffle untuk randomness saat tie
-            // Step 1: Collect dengan preserving keys (tim_id => frequency)
-            $collection = collect($timFrequency);
-            
-            // Step 2: Sort by frequency (ascending) - LRA: yang paling jarang allocated duluan
-            // sortBy() preserves keys, jadi keys masih tim IDs
-            $sorted = $collection->sortBy(function ($freq, $timId) {
-                return $freq;
-            });
-            
-            // Step 3: Get tim IDs (keys) dalam urutan yang sudah di-sort
-            $allTimIds = $sorted->keys()->all();
-            
-            // Step 4: Shuffle untuk tie-breaking
-            shuffle($allTimIds);
-            
-            // Step 5: Sort lagi berdasarkan frequency (stable sort for tie-breaking)
-            usort($allTimIds, function ($a, $b) use ($timFrequency) {
-                return $timFrequency[$a] <=> $timFrequency[$b];
-            });
-            
-            // Step 6: Ambil tim sesuai timPerHari (yang paling jarang allocated)
-            $timHariIni = array_slice($allTimIds, 0, $timPerHari);
-
-            foreach ($timHariIni as $timId) {
-                $row = JadwalWfo::create([
-                    'periode_wfo_id' => $this->periodeId,
-                    'tim_id'         => $timId,
-                    'hari'           => $hari,
-                ]);
-
-                $created[] = $row;
-
-                // Increment frequency untuk tim ini
-                $timFrequency[$timId]++;
+            // Hapus alokasi ruangan lama untuk periode ini agar sinkron
+            if ($periode->tanggal_mulai && $periode->tanggal_selesai) {
+                AlokasiRuangan::betweenDates($periode->tanggal_mulai, $periode->tanggal_selesai)->delete();
             }
-        }
 
-        // Auto-generate alokasi ruangan awal berdasarkan pola jadwal WFO yang baru
-        if ($periode->tanggal_mulai && $periode->tanggal_selesai) {
-            $scheduler = app(LraScheduler::class);
-            $tanggalList = $scheduler->expandTanggal(
-                Carbon::parse($periode->tanggal_mulai),
-                Carbon::parse($periode->tanggal_selesai)
-            );
-
-            $alokasiHasil = $scheduler->generateAlokasiRuangan($tanggalList, $periode->id);
-            if (! empty($alokasiHasil)) {
-                $now = now();
-                AlokasiRuangan::insert(array_map(fn ($r) => [
-                    'tim_id' => $r['tim_id'],
-                    'ruangan_id' => $r['ruangan_id'],
-                    'tanggal' => $r['tanggal'],
-                    'expected_attendance' => $r['expected_attendance'] ?? null,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ], $alokasiHasil));
+            // Track frekuensi alokasi per tim (LRA algorithm)
+            $timFrequency = [];
+            foreach ($semuaTim as $tim) {
+                $timFrequency[$tim->id] = 0;
             }
-        }
+
+            // Generate untuk setiap hari
+            foreach (self::HARI as $hari) {
+                $collection = collect($timFrequency);
+                $sorted = $collection->sortBy(fn ($freq) => $freq);
+                $allTimIds = $sorted->keys()->all();
+                shuffle($allTimIds);
+                usort($allTimIds, fn ($a, $b): int => $timFrequency[$a] <=> $timFrequency[$b]);
+
+                $timHariIni = array_slice($allTimIds, 0, $timPerHari);
+
+                foreach ($timHariIni as $timId) {
+                    JadwalWfo::create([
+                        'periode_wfo_id' => $this->periodeId,
+                        'tim_id'         => $timId,
+                        'hari'           => $hari,
+                    ]);
+
+                    $createdCount++;
+                    $timFrequency[$timId]++;
+                }
+            }
+
+            // Auto-generate alokasi ruangan awal berdasarkan pola jadwal WFO yang baru
+            if ($periode->tanggal_mulai && $periode->tanggal_selesai) {
+                $scheduler = app(LraScheduler::class);
+                $tanggalList = $scheduler->expandTanggal(
+                    Carbon::parse($periode->tanggal_mulai),
+                    Carbon::parse($periode->tanggal_selesai)
+                );
+
+                $alokasiHasil = $scheduler->generateAlokasiRuangan($tanggalList, $periode->id);
+                if (! empty($alokasiHasil)) {
+                    $now = now();
+                    AlokasiRuangan::insert(array_map(fn (array $r): array => [
+                        'tim_id' => $r['tim_id'],
+                        'ruangan_id' => $r['ruangan_id'],
+                        'tanggal' => $r['tanggal'],
+                        'expected_attendance' => (int) ($r['expected_attendance'] ?? 0),
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ], $alokasiHasil));
+                }
+            }
+        });
 
         $this->refreshGrid();
 
@@ -575,7 +534,7 @@ new #[Title('Jadwal WFO')] #[Layout('layouts.admin')] class extends Component {
 
         Flux::toast(
             variant: 'success',
-            text: 'Jadwal WFO & alokasi ruangan berhasil di-generate! Total: '.count($created).' alokasi ('.$timPerHari.' tim × '.count(self::HARI).' hari).'
+            text: 'Jadwal WFO & alokasi ruangan berhasil di-generate! Total: '.$createdCount.' alokasi ('.$timPerHari.' tim × '.count(self::HARI).' hari).'
         );
     }
 

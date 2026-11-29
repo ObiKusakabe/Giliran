@@ -31,7 +31,7 @@
                         <div x-show="!useCustomDates" x-data="{
                             open: false,
                             selectedId: '{{ $periodeAktif?->id ?? ($daftarPeriode->first()?->id ?? '') }}',
-                            selectedLabel: '{{ $periodeAktif ? ($periodeAktif->nama . ' (' . $periodeAktif->tanggal_mulai?->format('d M Y') . ' - ' . $periodeAktif->tanggal_selesai?->format('d M Y') . ')' . ($periodeAktif->status === 'aktif' ? ' • [Aktif]' : '')) : ($daftarPeriode->first() ? ($daftarPeriode->first()->nama . ' (' . $daftarPeriode->first()->tanggal_mulai?->format('d M Y') . ' - ' . $daftarPeriode->first()->tanggal_selesai?->format('d M Y') . ')') : 'Pilih Periode') }}'
+                            selectedLabel: '{{ $periodeAktif ? (($periodeAktif->keterangan ?: 'Periode #' . $periodeAktif->id) . ' (' . $periodeAktif->tanggal_mulai?->format('d M Y') . ' - ' . $periodeAktif->tanggal_selesai?->format('d M Y') . ')' . ($periodeAktif->status === 'aktif' ? ' • [Aktif]' : '')) : ($daftarPeriode->first() ? (($daftarPeriode->first()->keterangan ?: 'Periode #' . $daftarPeriode->first()->id) . ' (' . $daftarPeriode->first()->tanggal_mulai?->format('d M Y') . ' - ' . $daftarPeriode->first()->tanggal_selesai?->format('d M Y') . ')') : 'Pilih Periode') }}'
                         }" @click.outside="open = false" class="relative">
                             <input type="hidden" name="periode_wfo_id" :value="selectedId">
                             
@@ -47,7 +47,7 @@
                             <div x-show="open" x-transition class="absolute z-50 mt-1 w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 shadow-xl py-1 max-h-60 overflow-y-auto">
                                 @foreach ($daftarPeriode as $p)
                                     @php
-                                        $pLabel = $p->nama . ' (' . $p->tanggal_mulai?->format('d M Y') . ' - ' . $p->tanggal_selesai?->format('d M Y') . ')' . ($p->status === 'aktif' ? ' • [Aktif]' : '');
+                                        $pLabel = ($p->keterangan ?: 'Periode #' . $p->id) . ' (' . $p->tanggal_mulai?->format('d M Y') . ' - ' . $p->tanggal_selesai?->format('d M Y') . ')' . ($p->status === 'aktif' ? ' • [Aktif]' : '');
                                     @endphp
                                     <button type="button" 
                                         @click="selectedId = '{{ $p->id }}'; selectedLabel = '{{ addslashes($pLabel) }}'; open = false"
@@ -150,7 +150,7 @@
                             <input type="checkbox" name="include_wfo" value="1" x-model="wfo" class="mt-0.5 rounded border-zinc-300 dark:border-zinc-600 text-blue-600 shadow-sm focus:ring-blue-500">
                             <div class="text-sm">
                                 <div class="font-medium text-zinc-900 dark:text-zinc-100">Jadwal WFO Mingguan (Lampiran 1)</div>
-                                <div class="text-xs text-zinc-500 dark:text-zinc-400">Matriks pembagian hari WFO tim Senin s.d. Sabtu</div>
+                                <div class="text-xs text-zinc-500 dark:text-zinc-400">Matriks pembagian hari WFO tim Senin s.d. Jumat</div>
                             </div>
                         </label>
 

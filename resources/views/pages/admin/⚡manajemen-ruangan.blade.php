@@ -1,5 +1,7 @@
 <?php
 
+use App\Helpers\DevModeHelper;
+use App\Models\AlokasiRuangan;
 use App\Models\Ruangan;
 use Flux\Flux;
 use Livewire\Attributes\Computed;
@@ -11,6 +13,7 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
 
     public ?int $editingId        = null;
     public string $nama_ruangan   = '';
+    public string $lokasi_gedung  = '';
     public int|string $kapasitas  = '';
     public string $status         = 'tersedia';
     public ?int $hapusId          = null;
@@ -21,10 +24,11 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
         return Ruangan::orderBy('nama_ruangan')
             ->get()
             ->map(fn ($r) => [
-                'id'           => $r->id,
-                'nama_ruangan' => $r->nama_ruangan,
-                'kapasitas'    => $r->kapasitas,
-                'status'       => $r->status,
+                'id'            => $r->id,
+                'nama_ruangan'  => $r->nama_ruangan,
+                'lokasi_gedung' => $r->lokasi_gedung ?? '',
+                'kapasitas'     => $r->kapasitas,
+                'status'        => $r->status,
             ])
             ->toArray();
     }
@@ -55,26 +59,29 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
 
     public function bukaFormEdit(int $id): void
     {
-        $ruangan            = Ruangan::findOrFail($id);
-        $this->editingId    = $id;
-        $this->nama_ruangan = $ruangan->nama_ruangan;
-        $this->kapasitas    = $ruangan->kapasitas;
-        $this->status       = $ruangan->status;
+        $ruangan             = Ruangan::findOrFail($id);
+        $this->editingId     = $id;
+        $this->nama_ruangan  = $ruangan->nama_ruangan;
+        $this->lokasi_gedung = $ruangan->lokasi_gedung ?? '';
+        $this->kapasitas     = $ruangan->kapasitas;
+        $this->status        = $ruangan->status;
         $this->modal('form-ruangan')->show();
     }
 
     public function simpan(): void
     {
         $this->validate([
-            'nama_ruangan' => 'required|string|max:100',
-            'kapasitas'    => 'required|integer|min:1|max:9999',
-            'status'       => 'required|in:tersedia,tidak_tersedia',
+            'nama_ruangan'  => 'required|string|max:100',
+            'lokasi_gedung' => 'nullable|string|max:100',
+            'kapasitas'     => 'required|integer|min:1|max:9999',
+            'status'        => 'required|in:tersedia,tidak_tersedia',
         ]);
 
         $data = [
-            'nama_ruangan' => $this->nama_ruangan,
-            'kapasitas'    => (int) $this->kapasitas,
-            'status'       => $this->status,
+            'nama_ruangan'  => $this->nama_ruangan,
+            'lokasi_gedung' => trim($this->lokasi_gedung) !== '' ? trim($this->lokasi_gedung) : null,
+            'kapasitas'     => (int) $this->kapasitas,
+            'status'        => $this->status,
         ];
 
         if ($this->editingId) {
@@ -88,6 +95,7 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
         $this->modal('form-ruangan')->close();
         $this->resetForm();
         unset($this->semuaRuangan, $this->totalRuangan, $this->totalRuanganTersedia, $this->totalRuanganTidakTersedia, $this->totalKapasitas);
+        $this->dispatch('ruangan-updated', rows: $this->semuaRuangan);
     }
 
     public function konfirmasiHapus(int $id): void
@@ -102,19 +110,25 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
             return;
         }
 
+        AlokasiRuangan::where('ruangan_id', $this->hapusId)
+            ->whereDate('tanggal', '>=', DevModeHelper::now()->toDateString())
+            ->delete();
+
         Ruangan::findOrFail($this->hapusId)->delete();
         Flux::toast(variant: 'success', text: 'Ruangan berhasil dihapus.');
         $this->modal('hapus-ruangan')->close();
         $this->hapusId = null;
         unset($this->semuaRuangan, $this->totalRuangan, $this->totalRuanganTersedia, $this->totalRuanganTidakTersedia, $this->totalKapasitas);
+        $this->dispatch('ruangan-updated', rows: $this->semuaRuangan);
     }
 
     private function resetForm(): void
     {
-        $this->editingId    = null;
-        $this->nama_ruangan = '';
-        $this->kapasitas    = '';
-        $this->status       = 'tersedia';
+        $this->editingId     = null;
+        $this->nama_ruangan  = '';
+        $this->lokasi_gedung = '';
+        $this->kapasitas     = '';
+        $this->status        = 'tersedia';
         $this->resetValidation();
     }
 }; ?>
@@ -129,9 +143,24 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
         page: 1,
         perPage: 10,
 
+        init() {
+            $wire.on('ruangan-updated', (payload) => {
+                const data = Array.isArray(payload) ? payload[0] : payload;
+                if (data && Array.isArray(data.rows)) {
+                    this.rows = data.rows;
+                }
+            });
+        },
+
         get filtered() {
             let data = [...this.rows];
-            if (this.q) data = data.filter(r => r.nama_ruangan.toLowerCase().includes(this.q.toLowerCase()));
+            if (this.q) {
+                const query = this.q.toLowerCase();
+                data = data.filter(r =>
+                    r.nama_ruangan.toLowerCase().includes(query) ||
+                    (r.lokasi_gedung || '').toLowerCase().includes(query)
+                );
+            }
             if (this.filterStatus) data = data.filter(r => r.status === this.filterStatus);
             data.sort((a, b) => {
                 let va = a[this.sortField] ?? ''; let vb = b[this.sortField] ?? '';
@@ -272,7 +301,12 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
                                   class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium flex-shrink-0"
                                   x-text="r.status==='tersedia' ? 'Tersedia' : 'Tidak Tersedia'"></span>
                         </div>
-                        <p class="text-xs text-zinc-400 mt-0.5" x-text="r.kapasitas + ' orang'"></p>
+                        <p class="text-xs text-zinc-400 mt-0.5">
+                            <span x-text="r.kapasitas + ' orang'"></span>
+                            <template x-if="r.lokasi_gedung">
+                                <span x-text="' · ' + r.lokasi_gedung"></span>
+                            </template>
+                        </p>
                     </div>
                     <flux:dropdown>
                         <flux:button variant="ghost" size="sm" icon="ellipsis-horizontal" />
@@ -297,6 +331,13 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
                             <svg x-show="sortField!=='nama_ruangan'" class="h-3.5 w-3.5 opacity-30" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4"/></svg>
                         </span>
                     </flux:table.column>
+                    <flux:table.column @click="toggleSort('lokasi_gedung')" class="cursor-pointer hover:text-zinc-900 dark:hover:text-zinc-100 select-none">
+                        <span class="inline-flex items-center gap-1">Lokasi Gedung
+                            <svg x-show="sortField==='lokasi_gedung' && sortDir==='asc'" class="h-3.5 w-3.5 text-brand" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7"/></svg>
+                            <svg x-show="sortField==='lokasi_gedung' && sortDir==='desc'" class="h-3.5 w-3.5 text-brand" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/></svg>
+                            <svg x-show="sortField!=='lokasi_gedung'" class="h-3.5 w-3.5 opacity-30" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4M17 8v12m0 0l4-4m-4 4l-4-4"/></svg>
+                        </span>
+                    </flux:table.column>
                     <flux:table.column @click="toggleSort('kapasitas')" align="center" class="cursor-pointer hover:text-zinc-900 dark:hover:text-zinc-100 select-none">
                         <span class="inline-flex items-center justify-center gap-1">Kapasitas
                             <svg x-show="sortField==='kapasitas' && sortDir==='asc'" class="h-3.5 w-3.5 text-brand" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7"/></svg>
@@ -316,12 +357,13 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
                 <flux:table.rows>
                     <template x-if="displayed.length === 0">
                         <flux:table.row>
-                            <flux:table.cell colspan="4" class="text-center text-zinc-400 text-sm py-8">Tidak ada ruangan yang cocok.</flux:table.cell>
+                            <flux:table.cell colspan="5" class="text-center text-zinc-400 text-sm py-8">Tidak ada ruangan yang cocok.</flux:table.cell>
                         </flux:table.row>
                     </template>
                     <template x-for="r in displayed" :key="r.id">
                         <flux:table.row>
                             <flux:table.cell class="font-medium text-zinc-900 dark:text-zinc-100" x-text="r.nama_ruangan"></flux:table.cell>
+                            <flux:table.cell class="text-zinc-500" x-text="r.lokasi_gedung || '—'"></flux:table.cell>
                             <flux:table.cell align="center" class="text-zinc-500" x-text="r.kapasitas + ' orang'"></flux:table.cell>
                             <flux:table.cell align="center">
                                 <span :class="r.status==='tersedia' ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400' : 'bg-red-100 dark:bg-red-950/40 text-red-700 dark:text-red-400'"
@@ -364,11 +406,12 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
     </flux:card>
 
     <flux:modal name="form-ruangan" class="max-w-md" 
-        x-on:close="$wire.editingId = null; $wire.nama_ruangan = ''; $wire.kapasitas = ''; $wire.status = 'tersedia';">
+        x-on:close="$wire.editingId = null; $wire.nama_ruangan = ''; $wire.lokasi_gedung = ''; $wire.kapasitas = ''; $wire.status = 'tersedia';">
         <div class="flex flex-col gap-5 p-1">
             <flux:heading size="lg">{{ $editingId ? 'Edit Ruangan' : 'Tambah Ruangan' }}</flux:heading>
             <form wire:submit="simpan" class="flex flex-col gap-4">
                 <flux:input wire:model="nama_ruangan" label="Nama Ruangan" placeholder="cth. Ruang Meeting A" required />
+                <flux:input wire:model="lokasi_gedung" label="Lokasi Gedung" placeholder="cth. Kantor Utama / Kantor Kedua" />
                 <flux:input wire:model="kapasitas" label="Kapasitas (orang)" type="number" min="1" placeholder="cth. 10" required />
                 {{-- Status — styled dropdown --}}
                 <div>
@@ -412,7 +455,7 @@ new #[Title('Ruangan')] #[Layout('layouts.admin')] class extends Component {
         <div class="flex flex-col gap-4 p-1">
             <div>
                 <flux:heading size="lg">Hapus Ruangan</flux:heading>
-                <flux:text class="mt-1 text-zinc-500">Data ruangan akan dihapus. Riwayat alokasi tidak akan terpengaruh.</flux:text>
+                <flux:text class="mt-1 text-zinc-500">Alokasi ruangan mulai hari ini ke depan untuk ruangan ini akan dikosongkan, sedangkan riwayat lampau tetap tersimpan.</flux:text>
             </div>
             <div class="flex justify-end gap-2">
                 <flux:modal.close><flux:button variant="ghost">Batal</flux:button></flux:modal.close>
