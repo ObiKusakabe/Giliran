@@ -48,7 +48,9 @@ if (!chromiumReady) {
 }
 
 // 3. Jalankan Playwright dalam mode Guided Watch (Layar Penuh + Spotlight + Ketuk untuk Lanjut)
-const pwArgs = ['playwright', 'test', '--headed', ...extraArgs];
+//    --max-failures=1 memastikan jika penguji menutup jendela Chrome (X) untuk membatalkan,
+//    test langsung berhenti bersih tanpa membuka ulang Chrome untuk skenario berikutnya.
+const pwArgs = ['playwright', 'test', '--headed', '--max-failures=1', ...extraArgs];
 const child = isWin
     ? spawn('cmd.exe', ['/d', '/s', '/c', 'npx', ...pwArgs], {
         cwd: rootDir,
