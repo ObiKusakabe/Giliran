@@ -4,7 +4,14 @@
     "type": "module",
     "scripts": {
         "build": "vite build",
-        "dev": "vite"
+        "dev": "vite",
+        "test:e2e": "playwright test",
+        "test:e2e:watch": "node scripts/run-e2e-watch.mjs",
+        "test:e2e:asked-fix": "node scripts/run-e2e-watch.mjs tests/e2e/01-alokasi-ruangan-mentor.spec.js",
+        "test:e2e:additional-fix": "node scripts/run-e2e-watch.mjs tests/e2e/02-fitur-pendukung.spec.js",
+        "test:e2e:mentor": "node scripts/run-e2e-watch.mjs tests/e2e/01-alokasi-ruangan-mentor.spec.js",
+        "test:e2e:tambahan": "node scripts/run-e2e-watch.mjs tests/e2e/02-fitur-pendukung.spec.js",
+        "test:e2e:report": "playwright show-report"
     },
     "dependencies": {
         "@fullcalendar/core": "^6.1.21",
@@ -24,5 +31,8 @@
         "@rollup/rollup-linux-x64-gnu": "4.9.5",
         "@tailwindcss/oxide-linux-x64-gnu": "^4.0.1",
         "lightningcss-linux-x64-gnu": "^1.29.1"
+    },
+    "devDependencies": {
+        "@playwright/test": "^1.65.1"
     }
 }

@@ -44,3 +44,9 @@ cloudflared.exe
 *tunnel*.ps1
 fix-tunnel.bat
 
+# Playwright E2E isolated database & test artifacts
+/database/e2e-testing.sqlite
+/database/e2e-testing.snapshot.sqlite
+/playwright-report/
+/test-results/
+
